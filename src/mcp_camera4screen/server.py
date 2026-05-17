@@ -20,6 +20,7 @@ Tools exposed:
 from __future__ import annotations
 
 import os
+import time
 import threading
 from dataclasses import dataclass
 from typing import Annotated, Any
@@ -30,7 +31,7 @@ from mcp.server.fastmcp import FastMCP, Image
 from pydantic import Field
 
 from . import __version__
-from .autotune import auto_tune
+from .autotune import auto_tune as _autotune_run
 from .camera import CameraError, capture_frame, list_video_devices
 from .controls import (
     ControlError,
@@ -306,14 +307,43 @@ def capture_screen(
     manual_corners: Corners = None,
     image_format: Annotated[str, Field(pattern="^(png|jpeg)$")] = "png",
     jpeg_quality: Annotated[int, Field(ge=1, le=100)] = 90,
+    auto_tune: Annotated[bool, Field(description="Closed-loop tune exposure, WB and saturation before detection. Adds ~1s. Set False to use whatever the camera is currently configured for.")] = True,
 ) -> Image:
     """Detect the LCD screen, rectify it, cache the warp for live preview, and
     return the rectified image. Subsequent live frames will be rectified with
     the same warp until the camera changes or this tool is called again.
+
+    With auto_tune=True (default) the tuner runs a parameterless ETTR
+    exposure search (push to the brightest value that doesn't clip),
+    closed-loop white-balance, and closed-loop saturation peak — no
+    "brightness target" knob to set; the optimum is determined by the
+    scene. If the result is wrong the right fix is the algorithm, not a
+    different number.
     """
     global _warp_cache
     preview = _ensure_preview()
     idx = _resolve_camera_index(camera_index)
+
+    # Single-exposure flow:
+    #   1. Quick "bootstrap" tune at the default target so the frame is in
+    #      a sane brightness range for detection.
+    #   2. Detect the LCD → we now know exactly where it is.
+    #   3. Re-tune using that LCD region as the metric mask. WB uses pixels
+    #      OUTSIDE the LCD (no contamination from coloured LCD content);
+    #      exposure & saturation use pixels INSIDE.
+    #   4. Re-detect on the final tuned frame in case the lighting helps
+    #      tighten the corners; fall back to step 2's corners if it fails.
+    if auto_tune and manual_corners is None:
+        try:
+            _autotune_run(
+                idx,
+                get_frame=lambda: _grab(idx, fresh=True),
+                tune_focus=False,
+                exposure_iters=10,
+            )
+        except (CameraError, ControlError) as exc:
+            preview.store.set_status(f"camera{idx} bootstrap-tune skipped: {exc}")
+
     try:
         frame = _grab(idx, fresh=True)
     except CameraError as exc:
@@ -336,6 +366,45 @@ def capture_screen(
         preview.store.set_status(f"camera{idx} detection failed: {exc}")
         raise
 
+    detection_frame = frame
+
+    # Step 3: re-tune with the actual LCD region as the metric mask.
+    if auto_tune and manual_corners is None:
+        h, w = frame.shape[:2]
+        lcd_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillConvexPoly(lcd_mask, det.corners.astype(np.int32), 255)
+        try:
+            _autotune_run(
+                idx,
+                get_frame=lambda: _grab(idx, fresh=True),
+                tune_focus=False,
+                exposure_iters=10,
+                lcd_mask=lcd_mask,
+            )
+        except (CameraError, ControlError) as exc:
+            preview.store.set_status(f"camera{idx} ROI-tune skipped: {exc}")
+        try:
+            frame = _grab(idx, fresh=True)
+        except CameraError:
+            pass
+        # Step 4: re-detect on the final tuned frame; keep the new corners
+        # if the detector still finds something plausible.
+        try:
+            det = detect_screen(
+                frame,
+                min_area_ratio=min_area_ratio,
+                output_width=output_width,
+                output_height=output_height,
+                manual_corners=None,
+                margin_ratio=margin_ratio,
+                rotation_degrees=rotation_degrees,
+                flip_horizontal=flip_horizontal,
+                flip_vertical=flip_vertical,
+            )
+            detection_frame = frame
+        except DetectionError:
+            pass
+
     # Cache the detected corners as the manual basis for re-warp on each live
     # frame. We store the *pre-margin* corners (det.corners is already
     # post-margin) so re-applying margin_ratio doesn't compound.
@@ -351,7 +420,10 @@ def capture_screen(
         }
 
     preview.store.set("warped", det.warped)
-    preview.store.set("debug", annotate(frame, det))
+    # Debug overlay shows corners on the detection-time frame (which is the
+    # bright "easy-to-detect" exposure) so it's obvious where the algorithm
+    # found the LCD edge.
+    preview.store.set("debug", annotate(detection_frame, det))
     preview.store.set_status(
         f"camera{idx} OK {det.source} {det.output_size[0]}x{det.output_size[1]} "
         f"rot={rotation_degrees} margin={margin_ratio}"
@@ -568,19 +640,17 @@ def set_brightness(
 @mcp.tool()
 def auto_tune_camera(
     camera_index: CameraIndex = None,
-    bright_target_lo: Annotated[int, Field(ge=100, le=250, description="99th-percentile luminance the search aims for (180 = clearly bright but not blown out)")] = 180,
-    clip_target_pct: Annotated[float, Field(ge=0.0, le=10.0, description="Maximum allowed clipped-pixel percentage (1.0 = 1%)")] = 1.0,
     tune_focus: bool = True,
 ) -> str:
-    """Closed-loop tune exposure and focus for the active camera."""
+    """Closed-loop tune exposure (ETTR), white balance and saturation for the
+    active camera. Parameterless: the optimum is determined by the scene.
+    """
     idx = _resolve_camera_index(camera_index)
     get_frame = lambda: _grab(idx, fresh=True)
     try:
-        res = auto_tune(
+        res = _autotune_run(
             idx,
             get_frame=get_frame,
-            bright_target_lo=bright_target_lo,
-            clip_target_pct=clip_target_pct,
             tune_focus=tune_focus,
         )
     except ControlError as exc:

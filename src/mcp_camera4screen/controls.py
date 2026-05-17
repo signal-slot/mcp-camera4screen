@@ -115,7 +115,10 @@ def set_many(camera_index: int, settings: dict[str, int]) -> dict[str, int | str
     return actual
 
 
-# Sane preset for capturing a backlit LCD in a normal room.
+# Sane preset for capturing a backlit LCD in a normal room — a starting
+# point. auto_tune_camera then closed-loop-tunes exposure, focus, and WB
+# from these defaults so the result matches the actual scene rather than
+# any hardcoded illuminant assumption.
 LCD_PRESET: dict[str, int] = {
     "auto_exposure": 1,             # 1 = Manual on UVC
     "exposure_time_absolute": 80,
@@ -123,5 +126,5 @@ LCD_PRESET: dict[str, int] = {
     "backlight_compensation": 0,
     "focus_automatic_continuous": 0,
     "focus_absolute": 8,
-    "white_balance_automatic": 1,
+    "white_balance_automatic": 0,   # auto_tune will pick the right value
 }

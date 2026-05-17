@@ -202,9 +202,14 @@ def _find_screen_quad(frame: np.ndarray, min_area_ratio: float) -> np.ndarray | 
         # Uniformity is measured on the V (max channel) plane rather than
         # grayscale luminance, so a colourful LCD (red/magenta/yellow stripes)
         # still scores as uniform — all fully-saturated colours have V≈255.
+        # Weight kept low because a colour-test pattern has genuinely
+        # variable interior — penalising that would make the detector prefer
+        # a tight crop on the uniform sub-region.
         uniformity = _interior_uniformity(smooth_v, quad)
-        # Weighted blend: aspect+uniformity dominate, area as a tiebreaker.
-        return 0.45 * aspect + 0.35 * uniformity + 0.20 * min(area_ratio, 0.85)
+        # Bias the blend toward area: the LCD is the largest LCD-shaped
+        # bright thing in the frame, so a candidate that covers more of it
+        # is almost always the right answer.
+        return 0.35 * aspect + 0.20 * uniformity + 0.45 * min(area_ratio, 0.85)
 
     scored = [(score(item), item[1]) for item in pool]
     scored.sort(key=lambda x: x[0], reverse=True)
