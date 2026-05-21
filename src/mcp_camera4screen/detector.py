@@ -358,6 +358,16 @@ def detect_screen(
         corners = _order_corners(pts)
         source = "manual"
     else:
+        # Refuse to "detect" on a blanked sensor — without this guard a
+        # shuttered / capped camera's near-black noise still produces
+        # garbage quads (the masks find a contour somewhere in the noise),
+        # and the caller gets back a fake corners-on-darkness result. An
+        # explicit error is the only honest response.
+        if frame_looks_blanked(frame):
+            raise DetectionError(
+                "frame appears blanked (shutter / lens cap / no signal); "
+                "no quadrilateral can be detected on a sensor with no scene"
+            )
         quad = _find_screen_quad(frame, min_area_ratio)
         if quad is None:
             raise DetectionError(
