@@ -122,6 +122,89 @@ def _interior_uniformity(gray: np.ndarray, quad: np.ndarray) -> float:
     return float(max(0.0, 1.0 - s / 80.0))
 
 
+def _edge_strength_score(grad: np.ndarray, quad: np.ndarray, thickness: int = 8) -> float:
+    """Mean gradient magnitude along the quad's border, normalised to 0..1.
+
+    The real LCD/bezel transition has a non-trivial gradient; a "phantom" quad
+    that just traces the image frame (no actual content boundary there) scores
+    near zero. This is the discriminator that lets us drop the heuristic
+    92%-area rejection — real LCDs that fill almost the whole frame still
+    have a real edge, false detections of "the frame itself" don't.
+    """
+    h, w = grad.shape
+    m = np.zeros((h, w), dtype=np.uint8)
+    pts = quad.reshape(-1, 2).astype(np.int32)
+    cv2.polylines(m, [pts], True, 255, thickness)
+    if not m.any():
+        return 0.0
+    selection = grad[m > 0]
+    if selection.size == 0:
+        return 0.0
+    norm = float(np.percentile(grad, 95)) + 1e-3
+    return float(min(1.0, selection.mean() / norm))
+
+
+def _is_frame_quad(quad: np.ndarray, frame_shape: tuple[int, int], tol_ratio: float = 0.015) -> bool:
+    """True if the quad just traces the image frame itself.
+
+    Reject those: a real LCD might fill the frame, but its corners won't be
+    pinned to (0,0)/(W,0)/(W,H)/(0,H) exactly — there is always a tiny
+    perspective offset or bezel margin.
+    """
+    h, w = frame_shape
+    tol = tol_ratio * max(h, w)
+    corners = np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32)
+    quad_pts = quad.reshape(-1, 2).astype(np.float32)
+    matched = 0
+    for corner in corners:
+        dists = np.linalg.norm(quad_pts - corner, axis=1)
+        if dists.min() < tol:
+            matched += 1
+    return matched >= 3
+
+
+def _ui_bright_quad(value_channel: np.ndarray, percentile: float = 92.0) -> np.ndarray | None:
+    """Quad from the rotated bounding rectangle of bright UI elements.
+
+    For LCDs displaying any content there is *something* on the panel brighter
+    than its surroundings — icons, text, status bars, even backlight bleed.
+    The bounding rotated rectangle of those bright pixels closely tracks the
+    LCD content area, independent of bezel colour and background clutter.
+    Where the existing brightness/darkness segmentation falls apart (dark UI
+    + non-black bezel + textured background) this strategy still recovers
+    the correct LCD outline.
+    """
+    h, w = value_channel.shape
+    t = int(np.percentile(value_channel, percentile))
+    if t >= 250:
+        t = int(np.percentile(value_channel, 80))
+    mask = (value_channel > t).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(
+        mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    )
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if n <= 1:
+        return None
+    min_cc = max(50, int(h * w * 1e-5))
+    keep = np.zeros_like(mask)
+    for i in range(1, n):
+        if stats[i, cv2.CC_STAT_AREA] >= min_cc:
+            keep[labels == i] = 255
+    if not keep.any():
+        return None
+    ys, xs = np.where(keep > 0)
+    if ys.size < 64:
+        return None
+    points = np.stack([xs, ys], axis=1).astype(np.float32)
+    (cx, cy), (rw, rh), angle = cv2.minAreaRect(points)
+    if rw < 1 or rh < 1:
+        return None
+    box = cv2.boxPoints(((cx, cy), (rw, rh), angle))
+    box[:, 0] = np.clip(box[:, 0], 0, w - 1)
+    box[:, 1] = np.clip(box[:, 1], 0, h - 1)
+    return box.astype(np.float32)
+
+
 def _bezel_hole_mask(value_channel: np.ndarray, dark_thresh: int = 50) -> np.ndarray:
     """Return a mask of regions enclosed by a dark (assumed-black) bezel.
 
@@ -150,20 +233,23 @@ def _bezel_hole_mask(value_channel: np.ndarray, dark_thresh: int = 50) -> np.nda
 def _find_screen_quad(frame: np.ndarray, min_area_ratio: float) -> np.ndarray | None:
     """Find the LCD-likeliest 4-vertex convex quad.
 
-    Generates candidates from four sources:
+    Generates candidates from five sources:
       - Canny edge contours (works when the bezel has clean edges)
       - OTSU "bright" mask on HSV-Value channel (catches coloured content
         like a blue patch that grayscale luminance would drop)
       - OTSU "dark" mask (off / dark-content LCD against brighter surroundings)
-      - "Black bezel hole" mask — any bright region enclosed by black on all
-        sides (the LCD is, by assumption, framed by a black bezel)
-    Then scores each candidate by area + aspect-ratio plausibility + interior
-    uniformity, and returns the winner.
+      - "Black bezel hole" mask — bright region enclosed by black on all sides
+      - "UI-bright rotated bounding rectangle" — the rotated bbox of the
+        brightest UI elements; the strategy of last resort that still works
+        on dark/black-base LCDs with non-black bezels (where every
+        brightness-vs-darkness segmentation fails).
+    Then scores each candidate by aspect + boundary edge strength + area, and
+    returns the winner. The `_edge_strength_score` discriminator replaces the
+    old hard "area > 92%" rejection: real LCDs that genuinely fill the frame
+    have a real bezel edge, false "frame itself" detections do not.
     """
     h, w = frame.shape[:2]
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    # V channel is max(R,G,B); coloured content (e.g. saturated blue) keeps a
-    # high value here even when grayscale luminance would be modest.
     value = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)[..., 2]
     smooth_v = cv2.bilateralFilter(value, d=7, sigmaColor=50, sigmaSpace=50)
     smooth = cv2.bilateralFilter(gray, d=7, sigmaColor=50, sigmaSpace=50)
@@ -180,6 +266,10 @@ def _find_screen_quad(frame: np.ndarray, min_area_ratio: float) -> np.ndarray | 
     dark = cv2.bitwise_not(bright)
     bezel_hole = _bezel_hole_mask(smooth_v)
 
+    sx = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3)
+    sy = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3)
+    grad = cv2.magnitude(sx, sy)
+
     min_area = w * h * min_area_ratio
     frame_area = float(w * h)
     pool: list[tuple[float, np.ndarray]] = []
@@ -188,28 +278,28 @@ def _find_screen_quad(frame: np.ndarray, min_area_ratio: float) -> np.ndarray | 
     pool.extend(_candidates_from_mask(dark, min_area))
     pool.extend(_candidates_from_mask(bezel_hole, min_area))
 
+    ui_quad = _ui_bright_quad(smooth_v)
+    if ui_quad is not None:
+        ui_area = float(cv2.contourArea(ui_quad.astype(np.float32)))
+        if ui_area >= min_area:
+            pool.append((ui_area, ui_quad))
+
     if not pool:
         return None
 
     def score(item: tuple[float, np.ndarray]) -> float:
         area, quad = item
         area_ratio = area / frame_area
-        # Reject near-full-frame quads — those are almost always the whole
-        # background, not an LCD.
-        if area_ratio > 0.92:
+        if _is_frame_quad(quad, (h, w)):
             return -1.0
         aspect = _aspect_score(quad)
-        # Uniformity is measured on the V (max channel) plane rather than
-        # grayscale luminance, so a colourful LCD (red/magenta/yellow stripes)
-        # still scores as uniform — all fully-saturated colours have V≈255.
-        # Weight kept low because a colour-test pattern has genuinely
-        # variable interior — penalising that would make the detector prefer
-        # a tight crop on the uniform sub-region.
-        uniformity = _interior_uniformity(smooth_v, quad)
-        # Bias the blend toward area: the LCD is the largest LCD-shaped
-        # bright thing in the frame, so a candidate that covers more of it
-        # is almost always the right answer.
-        return 0.35 * aspect + 0.20 * uniformity + 0.45 * min(area_ratio, 0.85)
+        edge = _edge_strength_score(grad, quad)
+        # Aspect: rectangles win.
+        # Edge strength: weeds out blob candidates that don't actually
+        # coincide with a brightness transition (i.e. not a real bezel edge).
+        # Area: bigger is better, capped so a candidate that's "close to right
+        # size" isn't beaten by a candidate that's "twice the LCD size".
+        return 0.30 * aspect + 0.35 * edge + 0.35 * min(area_ratio, 0.90)
 
     scored = [(score(item), item[1]) for item in pool]
     scored.sort(key=lambda x: x[0], reverse=True)
@@ -311,6 +401,23 @@ def detect_screen(
     )
 
 
+def frame_looks_blanked(
+    frame: np.ndarray, max_mean: float = 50.0, max_std: float = 5.0
+) -> bool:
+    """True if the frame appears to be from a blanked sensor.
+
+    A capped, shuttered, or unpowered camera delivers a near-uniform dim
+    frame. The discriminator is std: even a very dark scene with real
+    content has std > 5 once the camera amplifies it; a blanked sensor
+    sits at sensor-noise level (std 1-3 with a dim baseline that varies
+    by camera, often around 15-25 thanks to dark-current offset). The
+    `max_mean` cap is a sanity check so a uniform white card (std small,
+    mean high) isn't called blanked.
+    """
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    return float(gray.std()) < max_std and float(gray.mean()) < max_mean
+
+
 def score_screen(frame: np.ndarray, min_area_ratio: float = 0.05) -> float:
     """Return a 0..1 score for how likely the frame contains an LCD screen.
 
@@ -320,8 +427,12 @@ def score_screen(frame: np.ndarray, min_area_ratio: float = 0.05) -> float:
     The score combines:
       - detected quad area / frame area (more screen-like if it dominates)
       - mean brightness inside the quad (LCDs are usually brighter than bezels)
-    Returns 0.0 if no quadrilateral is found.
+    Returns 0.0 if no quadrilateral is found or the frame is blanked (a
+    shuttered / capped camera shouldn't beat a working one just because its
+    "LCD" happens to cover the whole frame).
     """
+    if frame_looks_blanked(frame):
+        return 0.0
     quad = _find_screen_quad(frame, min_area_ratio)
     if quad is None:
         return 0.0

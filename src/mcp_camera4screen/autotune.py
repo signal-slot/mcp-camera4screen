@@ -192,41 +192,94 @@ def _tune_exposure(
     return chosen, last_frame, notes
 
 
-def _achromatic_rgb_means(
-    frame: np.ndarray, exclude_mask: np.ndarray | None = None
-) -> tuple[float, float, float, int] | None:
-    """Mean R, G, B of the least-saturated pixels in the frame.
+def _wb_should_include_lcd(
+    frame: np.ndarray,
+    lcd_mask: np.ndarray | None,
+    neutral_chroma_thresh: int = 20,
+    neutral_frac_thresh: float = 0.40,
+) -> bool:
+    """Decide whether the LCD interior is a trustworthy WB reference.
 
-    Used as the white-balance reference. We pick the LOWEST-chroma 20% of
-    usable pixels (mid-brightness, not clipped) so the algorithm always has a
-    reference even when the LCD fills most of the view with saturated colours.
+    True iff a meaningful fraction (default 40 %) of the LCD's pixels have
+    very low chroma — i.e. the screen is showing white or gray. In that
+    case the LCD's emissive output is the best possible neutral reference,
+    because unlike a painted bezel it isn't tinted by ambient lighting.
 
-    When `exclude_mask` is provided (e.g. the detected LCD region), those
-    pixels are excluded from the WB reference. This is the robust path: an
-    LCD displaying coloured content can throw the WB algorithm off because
-    its pixels aren't actually neutral even when low-chroma; excluding them
-    forces the calibration to use the bezel/background/room only.
+    False when the LCD is mostly saturated colour, in which case the LCD
+    pixels are *not* neutral and would bias WB toward over-correction; we
+    fall back to bezel / background pixels.
+
+    Note on range: this is a *classification* of the LCD's content (white
+    vs colourful), not the WB measurement itself, so we deliberately do
+    not gate on mid-brightness. A white-background LCD captured near ETTR
+    has its entire white area above 240 — gating on `mx <= 240` made the
+    heuristic see "almost no usable pixels" and default to False, sending
+    WB back to the bezel reference. The actual WB measurement in
+    `_select_wb_reference_pixels` keeps its tighter brightness band; this
+    classifier just needs to recognise that the LCD is showing neutral
+    content.
+    """
+    if lcd_mask is None:
+        return False
+    lcd_total = int((lcd_mask > 0).sum())
+    if lcd_total < 500:
+        return False
+    b, g, r = cv2.split(frame)
+    mx = np.maximum(np.maximum(r, g), b)
+    mn = np.minimum(np.minimum(r, g), b)
+    chroma = (mx.astype(np.int32) - mn.astype(np.int32))
+    inside_lcd = lcd_mask > 0
+    # Drop only the bottom of the histogram (true black, where RGB ratios
+    # are noise). Clipped whites stay in: they still report low chroma and
+    # that's exactly the "screen shows white" signal we're looking for.
+    bright_enough = mx >= 30
+    usable = inside_lcd & bright_enough
+    n_usable = int(usable.sum())
+    if n_usable < 200:
+        return False
+    neutral = usable & (chroma < neutral_chroma_thresh)
+    n_neutral = int(neutral.sum())
+    return (n_neutral / n_usable) >= neutral_frac_thresh
+
+
+def _select_wb_reference_pixels(
+    frame: np.ndarray, exclude_mask: np.ndarray | None
+) -> np.ndarray | None:
+    """Return a (N, 2) array of (y, x) pixel coordinates to use as WB reference.
+
+    The set is selected ONCE from the current frame: the lowest-chroma 20% of
+    pixels whose brightness is in the usable mid-band. Returning explicit
+    coordinates instead of a chroma threshold guarantees the search loop
+    measures the *same* pixels at every WB temperature, which is the
+    invariant the binary search needs. If we re-selected pixels at each
+    iteration (the previous approach) the chroma ranking would shift as the
+    camera gain changes, the picked set would drift, and search would
+    diverge.
     """
     b, g, r = cv2.split(frame)
     mx = np.maximum(np.maximum(r, g), b)
     mn = np.minimum(np.minimum(r, g), b)
     chroma = (mx.astype(np.int32) - mn.astype(np.int32))
-    usable = (mx >= 40) & (mx <= 240)
+    usable = (mx >= 40) & (mx <= 252)
     if exclude_mask is not None:
         usable = usable & (exclude_mask == 0)
-    n_usable = int(usable.sum())
-    if n_usable < 500:
+    if int(usable.sum()) < 500:
         return None
-    chroma_usable = chroma[usable]
-    threshold = int(np.percentile(chroma_usable, 20))
+    threshold = int(np.percentile(chroma[usable], 20))
     mask = usable & (chroma <= threshold)
-    n = int(mask.sum())
-    if n < 200:
+    if int(mask.sum()) < 200:
         return None
-    rm = float(r[mask].mean())
-    gm = float(g[mask].mean())
-    bm = float(b[mask].mean())
-    return rm, gm, bm, n
+    ys, xs = np.where(mask)
+    return np.stack([ys, xs], axis=1)
+
+
+def _measure_rgb_at(
+    frame: np.ndarray, coords: np.ndarray
+) -> tuple[float, float, float, int]:
+    """Mean B, G, R of `frame` at the given (y, x) coordinates. Returns (R, G, B, n)."""
+    b, g, r = cv2.split(frame)
+    ys, xs = coords[:, 0], coords[:, 1]
+    return float(r[ys, xs].mean()), float(g[ys, xs].mean()), float(b[ys, xs].mean()), int(coords.shape[0])
 
 
 def _tune_white_balance(
@@ -236,15 +289,26 @@ def _tune_white_balance(
 ) -> tuple[int | None, list[str]]:
     """Adjust white_balance_temperature so achromatic scene pixels render neutral.
 
-    Strategy: find pixels in the *whole frame* that are roughly grey (low
-    chroma), measure their R/G/B means, and binary-search WB temperature
-    until R ≈ G ≈ B for those pixels. Doing this on the whole frame (not
-    just the LCD) lets us calibrate even when the LCD itself is showing
-    saturated colours — we still have bezel/table/board to lean on.
+    Algorithm: bracket-and-narrow on a FIXED reference pixel set.
 
-    Returns (chosen temp, notes). If the scene has no neutral pixels at all
-    (rare — e.g. a solid-colour close-up filling the frame), returns
-    (None, ...) so the caller leaves WB at its current value.
+    1. Sample the lowest-chroma pixels of the current frame and remember
+       their coordinates. This is the WB reference and it does not change
+       across iterations — that's how we avoid the drift bug where each
+       binary-search step picked a different set of "low-chroma" pixels and
+       therefore measured something different each time.
+    2. Probe (R - B) at the minimum and maximum supported WB temperatures
+       to establish the camera's response polarity for this device.
+    3. If the two endpoints bracket zero, linearly interpolate to the
+       crossing temp, set it, verify; if the verification still isn't
+       balanced, recurse on the narrower bracket. Five probes is enough to
+       converge to within the camera's quantisation noise.
+    4. If the endpoints have the same sign, no temp in range fixes it;
+       return whichever was closer to zero.
+
+    The reference pixel selection itself uses `_wb_should_include_lcd` so a
+    white-base LCD acts as the reference (its emissive output is the most
+    reliable neutral surface) and a colourful LCD does not (the bezel /
+    background takes over).
     """
     notes: list[str] = []
     ctrls = list_controls(camera_index)
@@ -252,44 +316,115 @@ def _tune_white_balance(
     if wb_ctrl is None or wb_ctrl.minimum is None or wb_ctrl.maximum is None:
         notes.append("white_balance_temperature not supported")
         return None, notes
-    lo, hi = wb_ctrl.minimum, wb_ctrl.maximum
-    chosen: int | None = None
-    for i in range(7):
-        mid = (lo + hi) // 2
+    temp_min, temp_max = wb_ctrl.minimum, wb_ctrl.maximum
+
+    # Step 1: capture reference frame at a midpoint WB and pick fixed pixels.
+    mid_init = (temp_min + temp_max) // 2
+    try:
+        set_value(camera_index, "white_balance_temperature", mid_init)
+    except ControlError as e:
+        notes.append(f"set WB {mid_init} failed: {e}")
+        return None, notes
+    for _ in range(3):
+        get_frame()
+    seed_frame = get_frame()
+    include_lcd = _wb_should_include_lcd(seed_frame, lcd_mask)
+    notes.append(
+        f"WB reference: {'including' if include_lcd else 'excluding'} LCD interior"
+    )
+    coords = _select_wb_reference_pixels(
+        seed_frame, exclude_mask=None if include_lcd else lcd_mask
+    )
+    if coords is None:
+        notes.append("WB: no usable neutral reference pixels")
+        return None, notes
+    notes.append(f"WB reference set: {coords.shape[0]} pixels (locked across search)")
+
+    def imbalance_at(temp: int) -> tuple[float, float, float, float]:
+        """Set temp and return (R, G, B, (R-B)/G) measured on the fixed coords."""
         try:
-            set_value(camera_index, "white_balance_temperature", mid)
-        except ControlError as e:
-            notes.append(f"set WB {mid} failed: {e}")
-            break
-        # Same V4L2 settling delay as the exposure search.
+            set_value(camera_index, "white_balance_temperature", temp)
+        except ControlError:
+            pass
         for _ in range(3):
             get_frame()
         frame = get_frame()
-        sample = _achromatic_rgb_means(frame, exclude_mask=lcd_mask)
-        if sample is None:
-            notes.append(f"WB iter{i} temp={mid}: no neutral pixels in frame")
-            return None, notes
-        r, g, b, n = sample
-        # See note in caller: higher WB-temp value = camera assumes scene is
-        # cooler → boosts R, attenuates B. So R - B should rise with mid.
-        imbalance = (r - b) / max(g, 1.0)
+        r, g, b, _ = _measure_rgb_at(frame, coords)
+        imb = (r - b) / max(g, 1.0)
+        return r, g, b, imb
+
+    # Step 2: probe endpoints. Camera's response polarity is established by
+    # the sign of (imbalance(hi) - imbalance(lo)).
+    r_lo, g_lo, b_lo, imb_lo = imbalance_at(temp_min)
+    notes.append(
+        f"WB probe lo temp={temp_min} R={r_lo:.0f} G={g_lo:.0f} B={b_lo:.0f} (R-B)/G={imb_lo:+.3f}"
+    )
+    r_hi, g_hi, b_hi, imb_hi = imbalance_at(temp_max)
+    notes.append(
+        f"WB probe hi temp={temp_max} R={r_hi:.0f} G={g_hi:.0f} B={b_hi:.0f} (R-B)/G={imb_hi:+.3f}"
+    )
+
+    # Track the smallest |imbalance| observed across all probes — at the end
+    # we'll commit whichever temp got us closest to neutral. This is the
+    # robust fallback when endpoints don't bracket zero.
+    best_temp = temp_min if abs(imb_lo) <= abs(imb_hi) else temp_max
+    best_abs = min(abs(imb_lo), abs(imb_hi))
+
+    lo_temp, lo_imb = temp_min, imb_lo
+    hi_temp, hi_imb = temp_max, imb_hi
+
+    if lo_imb * hi_imb > 0:
+        # No zero-crossing in range: the camera can't fully neutralise this
+        # scene at any supported WB temp. Pick the endpoint with the smaller
+        # |imbalance|. That's the best we can do — anything further is a
+        # tinting limitation of the sensor / WB control range, not an
+        # algorithm bug.
+        chosen = best_temp
         notes.append(
-            f"WB iter{i} temp={mid} R={r:.0f} G={g:.0f} B={b:.0f} "
-            f"(R-B)/G={imbalance:+.3f} ref_px={n}"
+            f"WB: endpoints same sign ({imb_lo:+.3f}, {imb_hi:+.3f}); "
+            f"picking closer-to-neutral endpoint temp={chosen}"
         )
-        # Tight convergence: |R - B| within 2% of G ≈ visually neutral.
-        if abs(imbalance) < 0.02:
-            chosen = mid
-            notes.append(f"WB converged at {mid}")
-            break
-        if imbalance > 0:
-            hi = mid - 1
+    else:
+        # Step 3: bracket-and-narrow with linear interpolation. Each probe
+        # roughly halves the remaining error, so 4 iterations bring us to
+        # well below quantisation noise.
+        chosen = best_temp
+        for i in range(4):
+            # Linear interpolation: assume imbalance is roughly linear in temp.
+            if hi_imb == lo_imb:
+                break
+            t = lo_temp + (hi_temp - lo_temp) * (-lo_imb) / (hi_imb - lo_imb)
+            t = int(round(max(temp_min, min(temp_max, t))))
+            # Don't reprobe the same temp.
+            if t == lo_temp or t == hi_temp:
+                break
+            r, g, b, imb = imbalance_at(t)
+            notes.append(
+                f"WB iter{i} temp={t} R={r:.0f} G={g:.0f} B={b:.0f} (R-B)/G={imb:+.3f}"
+            )
+            if abs(imb) < best_abs:
+                best_abs = abs(imb)
+                best_temp = t
+            if abs(imb) < 0.02:
+                chosen = t
+                notes.append(f"WB converged at {t}")
+                break
+            # Shrink the bracket toward the side that still has a sign change.
+            if imb * lo_imb < 0:
+                hi_temp, hi_imb = t, imb
+            else:
+                lo_temp, lo_imb = t, imb
         else:
-            lo = mid + 1
-        if lo > hi:
-            chosen = mid
-            notes.append(f"WB search exhausted; last={mid} imbalance={imbalance:+.3f}")
-            break
+            # Loop finished without converging — commit the best we saw.
+            chosen = best_temp
+            notes.append(
+                f"WB did not converge inside loop; using best |imbalance|={best_abs:.3f} at temp={chosen}"
+            )
+
+    try:
+        set_value(camera_index, "white_balance_temperature", chosen)
+    except ControlError as e:
+        notes.append(f"could not pin WB {chosen}: {e}")
     return chosen, notes
 
 
@@ -362,9 +497,45 @@ def _tune_saturation(
     return notes
 
 
+def _focus_sharpness_at(
+    camera_index: int,
+    get_frame: FrameGetter,
+    value: int,
+    roi: tuple[slice, slice] | None,
+) -> tuple[int, float]:
+    """Set focus_absolute, drain stale buffers, return (value, sharpness).
+
+    The drain count matches the WB / exposure / saturation tuners — V4L2
+    control changes take 2-3 frames to propagate, and skipping the drain
+    makes adjacent focus samples measure stale frames so the peak detection
+    converges on garbage.
+    """
+    try:
+        set_value(camera_index, "focus_absolute", value)
+    except ControlError:
+        pass
+    time.sleep(0.2)
+    for _ in range(4):
+        get_frame()
+    frame = get_frame()
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    if roi is not None:
+        region = gray[roi]
+    else:
+        h, w = gray.shape
+        region = gray[h // 4 : 3 * h // 4, w // 4 : 3 * w // 4]
+    if region.size == 0:
+        region = gray
+    return value, _laplacian_var(region)
+
+
 def _tune_focus(
-    camera_index: int, get_frame: FrameGetter, samples: int
+    camera_index: int,
+    get_frame: FrameGetter,
+    samples: int,
+    roi: tuple[slice, slice] | None = None,
 ) -> tuple[int | None, float, list[str]]:
+    """Full focus-range sweep — peak Laplacian variance wins."""
     notes: list[str] = []
     ctrls = list_controls(camera_index)
     f_ctrl = _ctrl_by_name(ctrls, "focus_absolute")
@@ -380,16 +551,7 @@ def _tune_focus(
     best_value: int | None = None
     best_sharp = -1.0
     for v in range(lo, hi + 1, step):
-        try:
-            set_value(camera_index, "focus_absolute", v)
-        except ControlError as e:
-            notes.append(f"set focus {v} failed: {e}")
-            continue
-        frame = get_frame()
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        h, w = gray.shape
-        roi = gray[h // 4 : 3 * h // 4, w // 4 : 3 * w // 4]
-        sharp = _laplacian_var(roi)
+        v, sharp = _focus_sharpness_at(camera_index, get_frame, v, roi)
         notes.append(f"focus={v} sharpness={sharp:.1f}")
         if sharp > best_sharp:
             best_sharp = sharp
@@ -402,12 +564,82 @@ def _tune_focus(
     return best_value, best_sharp, notes
 
 
+def _validate_focus(
+    camera_index: int,
+    get_frame: FrameGetter,
+    roi: tuple[slice, slice] | None = None,
+    full_sweep_samples: int = 9,
+) -> tuple[int | None, float, list[str]]:
+    """3-point hill-climb around the current focus value (~1 s when stable).
+
+    Replaces "tune focus once then trust it forever" with "verify every
+    capture is at a local sharpness maximum". If the current value is a
+    local max, the cost is the 3 sample measurements (~1 s). If a neighbour
+    wins we move there and re-check; if hill-climbing fails to find any
+    meaningful sharpness, we fall back to a full sweep — that's the recovery
+    path when the previous calibration was for a different scene or distance.
+    """
+    notes: list[str] = []
+    ctrls = list_controls(camera_index)
+    f_ctrl = _ctrl_by_name(ctrls, "focus_absolute")
+    if f_ctrl is None or f_ctrl.minimum is None or f_ctrl.maximum is None:
+        notes.append("focus_absolute not supported on this camera")
+        return None, 0.0, notes
+    try:
+        set_value(camera_index, "focus_automatic_continuous", 0)
+    except ControlError as e:
+        notes.append(f"could not disable autofocus: {e}")
+    lo, hi = f_ctrl.minimum, f_ctrl.maximum
+    step = max(1, (hi - lo) // 8)
+    try:
+        current = int(get_value(camera_index, "focus_absolute") or ((lo + hi) // 2))
+    except ControlError:
+        current = (lo + hi) // 2
+
+    cur_v, cur_sharp = _focus_sharpness_at(camera_index, get_frame, current, roi)
+    notes.append(f"focus-check at {cur_v} sharp={cur_sharp:.1f} step={step}")
+
+    # Centre measurement essentially zero → no detectable detail at this
+    # focus, so don't trust 3-point hill-climb. Run a full sweep instead.
+    if cur_sharp < 5.0:
+        notes.append("centre sharpness very low; running full sweep")
+        return _tune_focus(camera_index, get_frame, full_sweep_samples, roi=roi)
+
+    best_v, best_sharp = cur_v, cur_sharp
+    for _ in range(4):
+        neighbours: list[tuple[int, float]] = []
+        if best_v - step >= lo:
+            v, s = _focus_sharpness_at(camera_index, get_frame, best_v - step, roi)
+            notes.append(f"focus={v} sharp={s:.1f}")
+            neighbours.append((v, s))
+        if best_v + step <= hi:
+            v, s = _focus_sharpness_at(camera_index, get_frame, best_v + step, roi)
+            notes.append(f"focus={v} sharp={s:.1f}")
+            neighbours.append((v, s))
+        better = [(v, s) for v, s in neighbours if s > best_sharp * 1.10]
+        if not better:
+            break
+        nv, ns = max(better, key=lambda t: t[1])
+        best_v, best_sharp = nv, ns
+        notes.append(f"moved to focus={best_v} sharp={best_sharp:.1f}")
+    try:
+        set_value(camera_index, "focus_absolute", best_v)
+    except ControlError as e:
+        notes.append(f"could not pin focus {best_v}: {e}")
+    # If we never found anything meaningfully sharp, fall back to full sweep.
+    if best_sharp < 30.0 and best_sharp < cur_sharp * 2.0:
+        notes.append(f"hill-climb peak {best_sharp:.1f} still poor; running full sweep")
+        return _tune_focus(camera_index, get_frame, full_sweep_samples, roi=roi)
+    return best_v, best_sharp, notes
+
+
 def auto_tune(
     camera_index: int,
     get_frame: FrameGetter | None = None,
     exposure_iters: int = 12,
     focus_samples: int = 8,
     tune_focus: bool = True,
+    full_focus_sweep: bool = False,
     lcd_mask: np.ndarray | None = None,
 ) -> TuneResult:
     """Run the exposure search, then the focus sweep. Returns final metrics.
@@ -459,7 +691,22 @@ def auto_tune(
     chosen_focus: int | None = None
     sharp = 0.0
     if tune_focus:
-        chosen_focus, sharp, focus_notes = _tune_focus(camera_index, get_frame, focus_samples)
+        # Build an ROI from the lcd_mask so focus is measured on what we
+        # actually care about (the LCD content) rather than the cluttered
+        # surroundings. Fall back to the central-crop heuristic when no mask
+        # is available (bootstrap pass before detection).
+        focus_roi: tuple[slice, slice] | None = None
+        if lcd_mask is not None and lcd_mask.any():
+            ys, xs = np.where(lcd_mask > 0)
+            focus_roi = (slice(ys.min(), ys.max() + 1), slice(xs.min(), xs.max() + 1))
+        if full_focus_sweep:
+            chosen_focus, sharp, focus_notes = _tune_focus(
+                camera_index, get_frame, focus_samples, roi=focus_roi
+            )
+        else:
+            chosen_focus, sharp, focus_notes = _validate_focus(
+                camera_index, get_frame, roi=focus_roi, full_sweep_samples=focus_samples
+            )
         notes.extend(focus_notes)
         frame = get_frame()
 

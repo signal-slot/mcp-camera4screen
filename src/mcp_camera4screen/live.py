@@ -16,7 +16,16 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from .camera import _MJPG  # type: ignore[attr-defined]
+from .camera import _MJPG, max_mjpg_size  # type: ignore[attr-defined]
+
+
+# Cap how often the live thread decodes MJPG. At 3264x2448 every frame is a
+# multi-megabyte JPEG and decoding it eats whole cores; `cap.grab()` discards
+# the buffer cheaply (no decode), and we only call `cap.retrieve()` at the
+# configured rate. 10 Hz is enough for the browser preview, which polls at
+# ~7 Hz, and for autotune which sleeps >100 ms between control changes.
+_DECODE_FPS = 10.0
+_DECODE_MIN_INTERVAL = 1.0 / _DECODE_FPS
 
 
 class LiveStream:
@@ -51,6 +60,10 @@ class LiveStream:
         if self._index == index and self._cap is not None and self._thread is not None:
             return self._frame is not None
         self.stop()
+        if width is None and height is None:
+            best = max_mjpg_size(index)
+            if best is not None:
+                width, height = best
         cap = cv2.VideoCapture(index, cv2.CAP_V4L2)
         if not cap.isOpened():
             cap.release()
@@ -97,17 +110,21 @@ class LiveStream:
         if cap is None:
             return
         consecutive_failures = 0
+        last_decode = 0.0
         while not self._stop.is_set():
+            # Pull the next buffer from the driver without decoding it.
+            # On V4L2 this is a DQBUF + immediate QBUF, so old MJPG buffers
+            # are recycled fast and we don't fall behind.
             try:
-                ok, frame = cap.read()
+                grabbed = cap.grab()
             except cv2.error as exc:
-                self._last_error = f"read error: {exc}"
+                self._last_error = f"grab error: {exc}"
                 consecutive_failures += 1
                 time.sleep(0.05)
                 if consecutive_failures > 20:
                     break
                 continue
-            if not ok or frame is None:
+            if not grabbed:
                 consecutive_failures += 1
                 time.sleep(0.05)
                 if consecutive_failures > 40:
@@ -115,6 +132,19 @@ class LiveStream:
                     break
                 continue
             consecutive_failures = 0
+
+            now = time.monotonic()
+            if now - last_decode < _DECODE_MIN_INTERVAL:
+                continue
+            last_decode = now
+
+            try:
+                ok, frame = cap.retrieve()
+            except cv2.error as exc:
+                self._last_error = f"retrieve error: {exc}"
+                continue
+            if not ok or frame is None:
+                continue
             self._last_error = None
             with self._lock:
                 self._frame = frame

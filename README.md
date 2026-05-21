@@ -20,6 +20,13 @@ MCP サーバー。
 | `capture_screen` | image  | 検出 → 透視変換した画面画像。微調整パラメータ多数             |
 | `capture_raw`    | image  | カメラ生フレーム                                              |
 | `capture_debug`  | image  | 生フレームに検出 4 頂点を重ねた診断用                         |
+| `open_camera`    | text   | カメラを open してこのサーバーが所有する                      |
+| `close_camera`   | text   | カメラを release して他プロセスに譲る                         |
+| `color_profile_status` | text | 現在の色補正状態 (保存済みプロファイル有無)                |
+| `generate_color_calibration_chart_file` | text | フルスクリーン表示用の色校正チャート PNG を書き出す |
+| `calibrate_color_profile` | text | 校正チャートから色プロファイルを作って保存               |
+| `calibrate_color_from_swatches` | text | 利用側が知っている正解色スウォッチから色プロファイルを作る |
+| `clear_color_profile_state` | text | 保存済み色プロファイルを削除して自動補正へ戻す         |
 | `list_cameras`   | text   | 動作確認できた `/dev/video*` を列挙                           |
 | `preview_url`    | text   | ライブプレビューページの URL                                  |
 
@@ -49,6 +56,58 @@ MCP サーバー。
 結果を眺めながら指示を返せる。
 
 ポート競合時は `MCP_CAMERA4SCREEN_PORT` で変更可。`8765–8815` を順に試す。
+
+## カメラの open / close
+
+このサーバーは live preview のためにカメラを開き続けることがある。
+他プロセスと共有したい場合は `close_camera()` で release し、使い終わったら
+`open_camera()` または各 `capture_*` ツールで再度 open する。
+
+## 色の補正
+
+このサーバーでは色補正を 3 段で扱う。
+
+1. カメラ制御
+   `auto_tune` が露出・WB・彩度を閉ループ調整する。
+2. 自動正規化
+   `capture_screen` は rectified 後の LCD 領域から黒点/白点を推定し、
+   無校正時でも標準的な sRGB へ寄せる。
+3. 校正プロファイル
+   一度プロファイルを作ると、以後の `capture_screen` とライブ preview
+   の rectified 画像に同じ補正が適用される。
+
+### 1回限りのチャート校正
+
+1. `generate_color_calibration_chart_file()` で PNG を作る
+2. その PNG を対象 LCD にフルスクリーン表示する
+3. `calibrate_color_profile()` を呼ぶ
+
+これで既知の 24 色パッチから `黒点 / 白点 / ガンマ / RGB ゲイン` を推定し、
+状態ファイルへ保存する。デフォルトでは色を混ぜる `3x3` 行列は使わない。
+
+### 利用側エージェントからの色校正
+
+利用側が「いま画面に何色を描いているか」を知っているなら、
+`calibrate_color_from_swatches(...)` が使える。
+
+各 swatch は rectified 後画像の正規化座標で指定する:
+
+```json
+[
+  { "x": 0.00, "y": 0.00, "width": 0.33, "height": 0.50, "rgb": [0, 0, 0], "label": "black" },
+  { "x": 0.33, "y": 0.00, "width": 0.33, "height": 0.50, "rgb": [255, 255, 255], "label": "white" },
+  { "x": 0.66, "y": 0.00, "width": 0.33, "height": 0.50, "rgb": [255, 0, 0], "label": "red" },
+  { "x": 0.00, "y": 0.50, "width": 0.33, "height": 0.50, "rgb": [0, 255, 0], "label": "green" },
+  { "x": 0.33, "y": 0.50, "width": 0.33, "height": 0.50, "rgb": [0, 0, 255], "label": "blue" },
+  { "x": 0.66, "y": 0.50, "width": 0.33, "height": 0.50, "rgb": [128, 128, 128], "label": "gray" }
+]
+```
+
+最低 3 swatch 必須だが、実用上は `black / white / R / G / B / gray` 以上を推奨。
+`「真っ赤を表示しているのに少し濁る」` ようなケースでは、利用側が既知の
+UI 色を数点渡すことで、その環境専用の補正を作れる。
+こちらもデフォルトは `色相を回さない` 保守的な補正で、強い混色補正は
+`allow_mixing=true` を明示したときだけ使う。
 
 ## インストール
 

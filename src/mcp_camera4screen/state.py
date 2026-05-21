@@ -73,3 +73,22 @@ def get_remembered_camera() -> tuple[int | None, str | None]:
         int(idx) if isinstance(idx, int) else None,
         name if isinstance(name, str) else None,
     )
+
+
+def remember_color_profile(profile: dict[str, Any]) -> None:
+    state = load()
+    state["color_profile"] = profile
+    save(state)
+
+
+def get_color_profile() -> dict[str, Any] | None:
+    state = load()
+    profile = state.get("color_profile")
+    return profile if isinstance(profile, dict) else None
+
+
+def clear_color_profile() -> None:
+    state = load()
+    if "color_profile" in state:
+        state.pop("color_profile", None)
+        save(state)

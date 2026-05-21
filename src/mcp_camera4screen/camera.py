@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import glob
 import os
+import re
+import shutil
+import subprocess
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -12,6 +15,51 @@ import numpy as np
 
 
 _MJPG = cv2.VideoWriter_fourcc(*"MJPG")
+
+_V4L2_CTL = shutil.which("v4l2-ctl")
+
+_FMT_HEADER_RE = re.compile(r"^\s*\[\d+\]:\s*'(?P<fourcc>\w+)'", re.MULTILINE)
+_SIZE_RE = re.compile(r"Size:\s*Discrete\s+(\d+)x(\d+)")
+
+
+def max_mjpg_size(index: int) -> tuple[int, int] | None:
+    """Return the largest MJPG (W, H) the device advertises, or None.
+
+    Cameras typically default to a small mode (often 640x480) when OpenCV
+    opens them without an explicit size. Querying the driver's advertised
+    format list lets us pick the camera's native max instead.
+    """
+    if _V4L2_CTL is None:
+        return None
+    try:
+        res = subprocess.run(
+            [_V4L2_CTL, "-d", f"/dev/video{index}", "--list-formats-ext"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    out = res.stdout
+
+    blocks: list[tuple[str, str]] = []
+    matches = list(_FMT_HEADER_RE.finditer(out))
+    for i, m in enumerate(matches):
+        start = m.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(out)
+        blocks.append((m.group("fourcc"), out[start:end]))
+
+    best: tuple[int, int] | None = None
+    for fourcc, body in blocks:
+        if fourcc != "MJPG":
+            continue
+        for sm in _SIZE_RE.finditer(body):
+            w, h = int(sm.group(1)), int(sm.group(2))
+            if best is None or w * h > best[0] * best[1]:
+                best = (w, h)
+    return best
 
 
 @dataclass(frozen=True)
@@ -88,6 +136,10 @@ def capture_frame(
     warmup_frames: int = 3,
 ) -> np.ndarray:
     """Grab a single frame. Tries MJPG first, falls back to default codec."""
+    if width is None and height is None:
+        best = max_mjpg_size(index)
+        if best is not None:
+            width, height = best
     # First attempt: MJPG with requested size
     try:
         with open_camera(index, width, height, fourcc=_MJPG) as cap:

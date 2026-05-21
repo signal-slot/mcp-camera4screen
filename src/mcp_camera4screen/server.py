@@ -22,17 +22,28 @@ from __future__ import annotations
 import os
 import time
 import threading
+import tempfile
 from dataclasses import dataclass
 from typing import Annotated, Any
 
 import cv2
 import numpy as np
 from mcp.server.fastmcp import FastMCP, Image
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from . import __version__
 from .autotune import auto_tune as _autotune_run
 from .camera import CameraError, capture_frame, list_video_devices
+from .color import (
+    ColorSwatch,
+    ColorProfile,
+    apply_color_profile,
+    color_correct_screen,
+    estimate_auto_profile,
+    fit_color_profile,
+    fit_color_profile_from_swatches,
+    generate_calibration_chart,
+)
 from .controls import (
     ControlError,
     LCD_PRESET,
@@ -41,10 +52,16 @@ from .controls import (
     set_many,
     set_value,
 )
-from .detector import DetectionError, annotate, detect_screen, score_screen
+from .detector import DetectionError, annotate, detect_screen, frame_looks_blanked, score_screen
 from .live import LiveStream
 from .preview import PreviewServer, find_free_port
-from .state import get_remembered_camera, remember_camera
+from .state import (
+    clear_color_profile,
+    get_color_profile,
+    get_remembered_camera,
+    remember_camera,
+    remember_color_profile,
+)
 
 mcp = FastMCP("mcp-camera4screen")
 
@@ -53,6 +70,53 @@ _active_camera_index: int | None = None
 _live = LiveStream()
 _warp_cache: dict[str, Any] | None = None
 _warp_lock = threading.Lock()
+
+# Cap how often the live thread pushes to the preview HTTP server. At
+# native res (e.g. 3264x2448 @ 30 fps) doing a JPEG encode + warp on every
+# frame burns hundreds of % CPU. The browser only polls at ~7 fps anyway,
+# so anything faster is wasted work.
+_PREVIEW_FPS = 10.0
+_PREVIEW_MIN_INTERVAL = 1.0 / _PREVIEW_FPS
+_PREVIEW_MAX_WIDTH = 1280
+_last_preview_push: float = 0.0
+
+
+def _downscale_for_preview(frame: np.ndarray) -> np.ndarray:
+    h, w = frame.shape[:2]
+    if w <= _PREVIEW_MAX_WIDTH:
+        return frame
+    scale = _PREVIEW_MAX_WIDTH / float(w)
+    return cv2.resize(
+        frame,
+        (_PREVIEW_MAX_WIDTH, max(1, int(round(h * scale)))),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def _current_color_profile() -> ColorProfile | None:
+    saved = get_color_profile()
+    if saved is None:
+        return None
+    return ColorProfile.from_dict(saved)
+
+
+def _render_screen_for_output(warped: np.ndarray) -> np.ndarray:
+    return color_correct_screen(warped, _current_color_profile())
+
+
+def _render_screen_for_preview(warped: np.ndarray, cached_profile: ColorProfile | None) -> np.ndarray:
+    """Apply a *pre-computed* profile to a live-preview warped frame.
+
+    The live thread runs at _DECODE_FPS so this is called ~10 Hz on a multi-MP
+    image. `color_correct_screen` falls back to `estimate_auto_profile` when no
+    profile is supplied, which runs `numpy.percentile` over the whole image —
+    that's the bottleneck py-spy flagged. By reusing the profile that
+    `capture_screen` computed once, we cut the per-frame work to the cheap
+    `apply_color_profile` path (no quantile / sort).
+    """
+    if cached_profile is None:
+        return warped
+    return apply_color_profile(warped, cached_profile)
 
 
 def _ensure_preview() -> PreviewServer:
@@ -87,12 +151,23 @@ def _encode(image, fmt: str = "png", quality: int = 90) -> Image:
 def _on_live_frame(frame: np.ndarray) -> None:
     """Live thread callback: push raw, re-apply cached warp for rectified.
 
+    Throttled to _PREVIEW_FPS and downscaled to _PREVIEW_MAX_WIDTH before
+    encoding — the live thread runs at the camera's native rate (e.g. 30 fps
+    at 3264x2448) which would otherwise burn hundreds of % CPU on JPEG encode
+    and warp work that the browser never sees.
+
     Intentionally does NOT touch the "debug" slot — the detected-corners image
     is pinned to whichever frame was used when the corners were last identified.
     """
+    global _last_preview_push
     if _preview is None:
         return
-    _preview.store.set("raw", frame)
+    now = time.monotonic()
+    if now - _last_preview_push < _PREVIEW_MIN_INTERVAL:
+        return
+    _last_preview_push = now
+
+    _preview.store.set("raw", _downscale_for_preview(frame))
     with _warp_lock:
         cache = _warp_cache
     if cache is None:
@@ -108,7 +183,12 @@ def _on_live_frame(frame: np.ndarray) -> None:
             flip_horizontal=cache["flip_horizontal"],
             flip_vertical=cache["flip_vertical"],
         )
-        _preview.store.set("warped", det.warped)
+        _preview.store.set(
+            "warped",
+            _downscale_for_preview(
+                _render_screen_for_preview(det.warped, cache.get("color_profile"))
+            ),
+        )
     except DetectionError:
         pass
 
@@ -117,6 +197,12 @@ def _ensure_live(idx: int) -> bool:
     _ensure_preview()
     _live.set_on_frame(_on_live_frame)
     return _live.switch_to(idx)
+
+
+def _release_live() -> None:
+    _live.stop()
+    if _preview is not None:
+        _preview.store.set_status("camera closed")
 
 
 def _grab(idx: int, fresh: bool = False) -> np.ndarray:
@@ -235,9 +321,33 @@ def _remember_active(idx: int) -> None:
         pass
 
 
+def _live_frame_is_blanked(timeout: float = 1.0) -> bool:
+    """True if the current live frame is from a blanked sensor.
+
+    Used to detect the "shutter closed / lens cap on / unpowered" case so
+    we can auto-fall-through to a different camera. Waits briefly because
+    the live thread may not have decoded its first frame yet.
+    """
+    _live.wait_for_frame(timeout=timeout)
+    sample = _live.latest()
+    if sample is None:
+        return True
+    return frame_looks_blanked(sample)
+
+
 def _resolve_camera_index(camera_index: int | None) -> int:
-    """Pick which camera to use this call, and make sure live is running for it."""
-    global _active_camera_index
+    """Pick which camera to use this call, and make sure live is running for it.
+
+    Cascade: explicit arg → in-memory cache → on-disk state → `_probe_all()`
+    winner → 0. Crucially: after the live stream is up, we sample a frame
+    and check if the sensor is blanked (shuttered / capped / unpowered). If
+    so, we fall through to `_probe_all()` and switch to a non-blanked
+    camera. This is what stops the server from silently spending minutes
+    on a useless dark feed when there's another working camera attached.
+    The auto-switch only fires when the caller did NOT pin a specific
+    `camera_index` — explicit selection wins.
+    """
+    global _active_camera_index, _warp_cache
     target: int
     if camera_index is not None:
         target = camera_index
@@ -250,7 +360,7 @@ def _resolve_camera_index(camera_index: int | None) -> int:
             _active_camera_index = target
         else:
             scored = _probe_all()
-            streamable = [s for s in scored if s.streamable]
+            streamable = [s for s in scored if s.streamable and s.score > 0.0]
             if not streamable:
                 _active_camera_index = 0
                 target = 0
@@ -258,16 +368,186 @@ def _resolve_camera_index(camera_index: int | None) -> int:
                 streamable.sort(key=lambda s: (s.score, -s.index), reverse=True)
                 target = streamable[0].index
                 _active_camera_index = target
+
     if _live.index != target:
-        global _warp_cache
         with _warp_lock:
             _warp_cache = None
         _ensure_live(target)
+
+    # Auto-fall-through for the "shutter closed" / blanked-sensor case. Only
+    # when the caller didn't pin a camera explicitly — an explicit pick
+    # always wins even if it's dark (the caller may be debugging).
+    if camera_index is None and _live_frame_is_blanked():
+        if _preview is not None:
+            _preview.store.set_status(
+                f"camera{target} appears blanked (shutter/cap?); probing alternatives"
+            )
+        scored = _probe_all()
+        candidates = [
+            s for s in scored
+            if s.streamable and s.score > 0.0 and s.index != target
+        ]
+        if candidates:
+            candidates.sort(key=lambda s: (s.score, -s.index), reverse=True)
+            target = candidates[0].index
+            _active_camera_index = target
+            with _warp_lock:
+                _warp_cache = None
+            _ensure_live(target)
+            if _preview is not None:
+                _preview.store.set_status(
+                    f"auto-switched to camera{target} ({candidates[0].name!r}) "
+                    f"score={candidates[0].score:.3f}"
+                )
+
     changed = _active_camera_index != target
     _active_camera_index = target
     if changed:
         _remember_active(target)
     return target
+
+
+@dataclass
+class _CaptureResult:
+    index: int
+    frame: np.ndarray
+    detection_frame: np.ndarray
+    det: Any
+
+
+def _detect_screen_capture(
+    camera_index: CameraIndex,
+    output_width: int | None,
+    output_height: int | None,
+    margin_ratio: float,
+    rotation_degrees: int,
+    flip_horizontal: bool,
+    flip_vertical: bool,
+    min_area_ratio: float,
+    manual_corners: Corners,
+    auto_tune: bool,
+) -> _CaptureResult:
+    preview = _ensure_preview()
+    idx = _resolve_camera_index(camera_index)
+
+    if auto_tune and manual_corners is None:
+        try:
+            _autotune_run(
+                idx,
+                get_frame=lambda: _grab(idx, fresh=True),
+                tune_focus=False,
+                exposure_iters=10,
+            )
+        except (CameraError, ControlError) as exc:
+            preview.store.set_status(f"camera{idx} bootstrap-tune skipped: {exc}")
+
+    frame = _grab(idx, fresh=True)
+    det = detect_screen(
+        frame,
+        min_area_ratio=min_area_ratio,
+        output_width=output_width,
+        output_height=output_height,
+        manual_corners=manual_corners,
+        margin_ratio=margin_ratio,
+        rotation_degrees=rotation_degrees,
+        flip_horizontal=flip_horizontal,
+        flip_vertical=flip_vertical,
+    )
+    detection_frame = frame
+
+    if auto_tune and manual_corners is None:
+        h, w = frame.shape[:2]
+        lcd_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillConvexPoly(lcd_mask, det.corners.astype(np.int32), 255)
+        try:
+            # ROI pass also revalidates focus on the *actual* LCD area so a
+            # stale calibration (different distance/scene) gets corrected on
+            # every capture. _validate_focus is the cheap path (~1 s when
+            # already in focus, falls back to a full sweep otherwise).
+            _autotune_run(
+                idx,
+                get_frame=lambda: _grab(idx, fresh=True),
+                tune_focus=True,
+                exposure_iters=10,
+                lcd_mask=lcd_mask,
+            )
+        except (CameraError, ControlError) as exc:
+            preview.store.set_status(f"camera{idx} ROI-tune skipped: {exc}")
+        try:
+            frame = _grab(idx, fresh=True)
+        except CameraError:
+            pass
+        try:
+            det = detect_screen(
+                frame,
+                min_area_ratio=min_area_ratio,
+                output_width=output_width,
+                output_height=output_height,
+                manual_corners=None,
+                margin_ratio=margin_ratio,
+                rotation_degrees=rotation_degrees,
+                flip_horizontal=flip_horizontal,
+                flip_vertical=flip_vertical,
+            )
+            detection_frame = frame
+        except DetectionError:
+            pass
+
+    return _CaptureResult(index=idx, frame=frame, detection_frame=detection_frame, det=det)
+
+
+def _cached_capture_matches(
+    idx: int,
+    output_width: int | None,
+    output_height: int | None,
+    margin_ratio: float,
+    rotation_degrees: int,
+    flip_horizontal: bool,
+    flip_vertical: bool,
+    manual_corners: Corners,
+) -> bool:
+    if manual_corners is not None:
+        return False
+    with _warp_lock:
+        cache = _warp_cache
+    if cache is None or cache.get("camera_index") != idx:
+        return False
+    return (
+        cache.get("requested_output_width") == output_width
+        and cache.get("requested_output_height") == output_height
+        and cache.get("requested_margin_ratio") == margin_ratio
+        and cache.get("rotation_degrees") == rotation_degrees
+        and cache.get("flip_horizontal") == flip_horizontal
+        and cache.get("flip_vertical") == flip_vertical
+    )
+
+
+def _capture_with_cached_warp(idx: int) -> tuple[np.ndarray, np.ndarray]:
+    with _warp_lock:
+        cache = None if _warp_cache is None else dict(_warp_cache)
+    if cache is None:
+        raise DetectionError("no cached screen detection")
+    frame = _grab(idx, fresh=True)
+    det = detect_screen(
+        frame,
+        manual_corners=cache["corners"],
+        output_width=cache["output_width"],
+        output_height=cache["output_height"],
+        margin_ratio=0.0,
+        rotation_degrees=cache["rotation_degrees"],
+        flip_horizontal=cache["flip_horizontal"],
+        flip_vertical=cache["flip_vertical"],
+    )
+    return frame, det.warped
+
+
+class ColorSwatchInput(BaseModel):
+    x: float = Field(ge=0.0, le=1.0, description="Left edge in rectified-image normalized coordinates")
+    y: float = Field(ge=0.0, le=1.0, description="Top edge in rectified-image normalized coordinates")
+    width: float = Field(gt=0.0, le=1.0, description="Width in rectified-image normalized coordinates")
+    height: float = Field(gt=0.0, le=1.0, description="Height in rectified-image normalized coordinates")
+    rgb: list[int] = Field(min_length=3, max_length=3, description="Expected sRGB color as [R, G, B] in 0..255")
+    label: str = Field(default="", description="Optional label for logging")
 
 
 CameraIndex = Annotated[
@@ -308,6 +588,7 @@ def capture_screen(
     image_format: Annotated[str, Field(pattern="^(png|jpeg)$")] = "png",
     jpeg_quality: Annotated[int, Field(ge=1, le=100)] = 90,
     auto_tune: Annotated[bool, Field(description="Closed-loop tune exposure, WB and saturation before detection. Adds ~1s. Set False to use whatever the camera is currently configured for.")] = True,
+    refresh_detection: Annotated[bool, Field(description="Re-detect the screen and refresh the cached warp. Default false: reuse the last detection if available.")] = False,
 ) -> Image:
     """Detect the LCD screen, rectify it, cache the warp for live preview, and
     return the rectified image. Subsequent live frames will be rectified with
@@ -323,103 +604,84 @@ def capture_screen(
     global _warp_cache
     preview = _ensure_preview()
     idx = _resolve_camera_index(camera_index)
-
-    # Single-exposure flow:
-    #   1. Quick "bootstrap" tune at the default target so the frame is in
-    #      a sane brightness range for detection.
-    #   2. Detect the LCD → we now know exactly where it is.
-    #   3. Re-tune using that LCD region as the metric mask. WB uses pixels
-    #      OUTSIDE the LCD (no contamination from coloured LCD content);
-    #      exposure & saturation use pixels INSIDE.
-    #   4. Re-detect on the final tuned frame in case the lighting helps
-    #      tighten the corners; fall back to step 2's corners if it fails.
-    if auto_tune and manual_corners is None:
+    if not refresh_detection and _cached_capture_matches(
+        idx=idx,
+        output_width=output_width,
+        output_height=output_height,
+        margin_ratio=margin_ratio,
+        rotation_degrees=rotation_degrees,
+        flip_horizontal=flip_horizontal,
+        flip_vertical=flip_vertical,
+        manual_corners=manual_corners,
+    ):
         try:
-            _autotune_run(
-                idx,
-                get_frame=lambda: _grab(idx, fresh=True),
-                tune_focus=False,
-                exposure_iters=10,
-            )
-        except (CameraError, ControlError) as exc:
-            preview.store.set_status(f"camera{idx} bootstrap-tune skipped: {exc}")
+            frame, warped = _capture_with_cached_warp(idx)
+        except (CameraError, DetectionError) as exc:
+            preview.store.set_status(f"camera{idx} cached capture failed: {exc}")
+            raise
+        corrected = _render_screen_for_output(warped)
+        preview.store.set("warped", corrected)
+        preview.store.set_status(f"camera{idx} OK cached warp")
+        return _encode(corrected, image_format, jpeg_quality)
+
+    # Drop the previous warp before autotune runs: the live thread would
+    # otherwise keep re-applying the old warp + colour profile to every
+    # decoded frame, which on an HD-sized warp is ~100 ms of CPU per frame.
+    # That work starves autotune's `_grab(fresh=True)` calls and makes the
+    # exposure / WB / saturation passes take many seconds each.
+    with _warp_lock:
+        _warp_cache = None
 
     try:
-        frame = _grab(idx, fresh=True)
-    except CameraError as exc:
-        preview.store.set_status(f"camera{idx} error: {exc}")
-        raise
-
-    try:
-        det = detect_screen(
-            frame,
-            min_area_ratio=min_area_ratio,
+        res = _detect_screen_capture(
+            camera_index=idx,
             output_width=output_width,
             output_height=output_height,
-            manual_corners=manual_corners,
             margin_ratio=margin_ratio,
             rotation_degrees=rotation_degrees,
             flip_horizontal=flip_horizontal,
             flip_vertical=flip_vertical,
+            min_area_ratio=min_area_ratio,
+            manual_corners=manual_corners,
+            auto_tune=auto_tune,
         )
+    except CameraError as exc:
+        preview.store.set_status(f"camera error: {exc}")
+        raise
     except DetectionError as exc:
-        preview.store.set_status(f"camera{idx} detection failed: {exc}")
+        preview.store.set_status(f"detection failed: {exc}")
         raise
 
-    detection_frame = frame
-
-    # Step 3: re-tune with the actual LCD region as the metric mask.
-    if auto_tune and manual_corners is None:
-        h, w = frame.shape[:2]
-        lcd_mask = np.zeros((h, w), dtype=np.uint8)
-        cv2.fillConvexPoly(lcd_mask, det.corners.astype(np.int32), 255)
-        try:
-            _autotune_run(
-                idx,
-                get_frame=lambda: _grab(idx, fresh=True),
-                tune_focus=False,
-                exposure_iters=10,
-                lcd_mask=lcd_mask,
-            )
-        except (CameraError, ControlError) as exc:
-            preview.store.set_status(f"camera{idx} ROI-tune skipped: {exc}")
-        try:
-            frame = _grab(idx, fresh=True)
-        except CameraError:
-            pass
-        # Step 4: re-detect on the final tuned frame; keep the new corners
-        # if the detector still finds something plausible.
-        try:
-            det = detect_screen(
-                frame,
-                min_area_ratio=min_area_ratio,
-                output_width=output_width,
-                output_height=output_height,
-                manual_corners=None,
-                margin_ratio=margin_ratio,
-                rotation_degrees=rotation_degrees,
-                flip_horizontal=flip_horizontal,
-                flip_vertical=flip_vertical,
-            )
-            detection_frame = frame
-        except DetectionError:
-            pass
+    det = res.det
+    detection_frame = res.detection_frame
 
     # Cache the detected corners as the manual basis for re-warp on each live
     # frame. We store the *pre-margin* corners (det.corners is already
     # post-margin) so re-applying margin_ratio doesn't compound.
+    # Also cache the colour profile to use in the live callback so it doesn't
+    # have to re-run `estimate_auto_profile` (numpy.percentile over the whole
+    # image) on every preview frame — that was burning ~300% CPU.
+    cached_profile = _current_color_profile()
+    if cached_profile is None:
+        cached_profile = estimate_auto_profile(det.warped)
     with _warp_lock:
         _warp_cache = {
+            "camera_index": idx,
             "corners": det.corners.tolist(),
             "output_width": det.output_size[0],
             "output_height": det.output_size[1],
             "margin_ratio": 0.0,
+            "requested_output_width": output_width,
+            "requested_output_height": output_height,
+            "requested_margin_ratio": margin_ratio,
             "rotation_degrees": rotation_degrees,
             "flip_horizontal": flip_horizontal,
             "flip_vertical": flip_vertical,
+            "color_profile": cached_profile,
         }
 
-    preview.store.set("warped", det.warped)
+    corrected = _render_screen_for_output(det.warped)
+    preview.store.set("warped", corrected)
     # Debug overlay shows corners on the detection-time frame (which is the
     # bright "easy-to-detect" exposure) so it's obvious where the algorithm
     # found the LCD edge.
@@ -428,7 +690,7 @@ def capture_screen(
         f"camera{idx} OK {det.source} {det.output_size[0]}x{det.output_size[1]} "
         f"rot={rotation_degrees} margin={margin_ratio}"
     )
-    return _encode(det.warped, image_format, jpeg_quality)
+    return _encode(corrected, image_format, jpeg_quality)
 
 
 @mcp.tool()
@@ -443,6 +705,40 @@ def capture_raw(
     frame = _grab(idx, fresh=False)
     preview.store.set_status(f"camera{idx} raw capture")
     return _encode(frame, image_format, jpeg_quality)
+
+
+@mcp.tool()
+def open_camera(
+    camera_index: CameraIndex = None,
+) -> str:
+    """Open the selected camera and keep it owned by this server."""
+    idx = _resolve_camera_index(camera_index)
+    if _live.index == idx and _live.latest() is not None:
+        frame = _live.latest()
+        return (
+            f"camera{idx} already open; live "
+            f"{frame.shape[1]}x{frame.shape[0]}" if frame is not None else f"camera{idx} already open"
+        )
+    ok = _ensure_live(idx)
+    if not ok:
+        return f"camera{idx} open failed: {_live.last_error or 'no frames'}"
+    preview = _ensure_preview()
+    preview.store.set_status(f"camera{idx} opened")
+    frame = _live.latest()
+    return (
+        f"camera{idx} opened; live "
+        f"{frame.shape[1]}x{frame.shape[0]}" if frame is not None else f"camera{idx} opened"
+    )
+
+
+@mcp.tool()
+def close_camera() -> str:
+    """Release the currently open camera so other processes can use it."""
+    idx = _live.index if _live.index is not None else _active_camera_index
+    if _live.index is None:
+        return "camera already closed"
+    _release_live()
+    return f"camera{idx} closed"
 
 
 @mcp.tool()
@@ -693,6 +989,168 @@ def preview_url() -> str:
         "the detected-corners panel stays pinned to the frame from which "
         "the corners were last identified."
     )
+
+
+@mcp.tool()
+def generate_color_calibration_chart_file(
+    output_path: Annotated[str | None, Field(description="Where to write the PNG chart. Omit to create a temp file.")] = None,
+    cell_size: Annotated[int, Field(ge=64, le=512, description="Patch size in pixels")] = 160,
+) -> str:
+    """Write a full-screen calibration chart PNG for one-off colour profiling."""
+    chart = generate_calibration_chart(cell_size=cell_size)
+    if output_path is None:
+        fd, output_path = tempfile.mkstemp(prefix="mcp-camera4screen-chart-", suffix=".png")
+        os.close(fd)
+    ok = cv2.imwrite(output_path, chart)
+    if not ok:
+        raise RuntimeError(f"failed to write calibration chart to {output_path}")
+    return (
+        f"{output_path}\n"
+        "Open this PNG full-screen on the target display, then run calibrate_color_profile(). "
+        "The chart must fill the LCD area that the camera sees."
+    )
+
+
+@mcp.tool()
+def calibrate_color_profile(
+    camera_index: CameraIndex = None,
+    auto_tune: bool = True,
+    min_area_ratio: Annotated[float, Field(ge=0.0, le=1.0)] = 0.05,
+    allow_mixing: bool = False,
+) -> str:
+    """Capture a full-screen chart, fit a colour profile, and persist it."""
+    preview = _ensure_preview()
+    try:
+        res = _detect_screen_capture(
+            camera_index=camera_index,
+            output_width=None,
+            output_height=None,
+            margin_ratio=0.0,
+            rotation_degrees=0,
+            flip_horizontal=False,
+            flip_vertical=False,
+            min_area_ratio=min_area_ratio,
+            manual_corners=None,
+            auto_tune=auto_tune,
+        )
+    except (CameraError, DetectionError) as exc:
+        return f"color calibration failed: {exc}"
+
+    try:
+        profile, report = fit_color_profile(res.det.warped, allow_mixing=allow_mixing)
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        return f"color calibration failed while fitting chart: {exc}"
+
+    remember_color_profile(profile.to_dict())
+    corrected = _render_screen_for_output(res.det.warped)
+    preview.store.set("warped", corrected)
+    preview.store.set("debug", annotate(res.detection_frame, res.det))
+    preview.store.set_status(
+        f"camera{res.index} color calibrated gamma={report.gamma:.3f} "
+        f"mae={report.mean_abs_error:.4f}"
+    )
+    return (
+        f"camera{res.index} color profile saved\n"
+        f"gamma={report.gamma:.3f} mean_abs_error={report.mean_abs_error:.4f} "
+        f"max_abs_error={report.max_abs_error:.4f} patches={report.sampled_patches}"
+    )
+
+
+@mcp.tool()
+def calibrate_color_from_swatches(
+    swatches: list[ColorSwatchInput],
+    camera_index: CameraIndex = None,
+    auto_tune: bool = True,
+    output_width: Annotated[int | None, Field(ge=16, le=8192)] = None,
+    output_height: Annotated[int | None, Field(ge=16, le=8192)] = None,
+    margin_ratio: Annotated[float, Field(ge=-0.5, le=0.5)] = 0.0,
+    rotation_degrees: int = 0,
+    flip_horizontal: bool = False,
+    flip_vertical: bool = False,
+    min_area_ratio: Annotated[float, Field(ge=0.0, le=1.0)] = 0.05,
+    manual_corners: Corners = None,
+    allow_mixing: bool = False,
+) -> str:
+    """Fit a colour profile from caller-provided expected swatches.
+
+    Each swatch is a rectangle in the *rectified* screen image, expressed in
+    normalized coordinates (0..1). The caller also provides the expected sRGB
+    colour for that rectangle, which lets an agent calibrate against UI it is
+    already rendering.
+    """
+    preview = _ensure_preview()
+    try:
+        res = _detect_screen_capture(
+            camera_index=camera_index,
+            output_width=output_width,
+            output_height=output_height,
+            margin_ratio=margin_ratio,
+            rotation_degrees=rotation_degrees,
+            flip_horizontal=flip_horizontal,
+            flip_vertical=flip_vertical,
+            min_area_ratio=min_area_ratio,
+            manual_corners=manual_corners,
+            auto_tune=auto_tune,
+        )
+    except (CameraError, DetectionError) as exc:
+        return f"swatch calibration failed: {exc}"
+
+    fit_swatches = [
+        ColorSwatch(
+            x=s.x,
+            y=s.y,
+            width=s.width,
+            height=s.height,
+            rgb=(int(s.rgb[0]), int(s.rgb[1]), int(s.rgb[2])),
+            label=s.label,
+        )
+        for s in swatches
+    ]
+    try:
+        profile, report = fit_color_profile_from_swatches(
+            res.det.warped,
+            fit_swatches,
+            allow_mixing=allow_mixing,
+        )
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        return f"swatch calibration failed while fitting profile: {exc}"
+
+    remember_color_profile(profile.to_dict())
+    corrected = _render_screen_for_output(res.det.warped)
+    preview.store.set("warped", corrected)
+    preview.store.set("debug", annotate(res.detection_frame, res.det))
+    preview.store.set_status(
+        f"camera{res.index} swatch-calibrated gamma={report.gamma:.3f} "
+        f"mae={report.mean_abs_error:.4f}"
+    )
+    labels = ", ".join(s.label for s in swatches if s.label) or f"{len(swatches)} swatches"
+    return (
+        f"camera{res.index} swatch color profile saved from {labels}\n"
+        f"gamma={report.gamma:.3f} mean_abs_error={report.mean_abs_error:.4f} "
+        f"max_abs_error={report.max_abs_error:.4f} patches={report.sampled_patches}"
+    )
+
+
+@mcp.tool()
+def color_profile_status() -> str:
+    """Describe the currently stored colour profile, if any."""
+    profile = _current_color_profile()
+    if profile is None:
+        return "no persisted color profile; capture_screen() is using automatic screen normalization"
+    return (
+        f"source={profile.source} gamma={profile.gamma:.3f} "
+        f"gains={tuple(round(v, 4) for v in profile.gains)} "
+        f"allow_mixing={profile.allow_mixing} "
+        f"black={tuple(round(v, 4) for v in profile.black_point)} "
+        f"white={tuple(round(v, 4) for v in profile.white_point)}"
+    )
+
+
+@mcp.tool()
+def clear_color_profile_state() -> str:
+    """Delete the persisted colour profile and fall back to automatic normalisation."""
+    clear_color_profile()
+    return "persisted color profile cleared"
 
 
 def serve() -> None:
