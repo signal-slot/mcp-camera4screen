@@ -633,6 +633,64 @@ def _validate_focus(
     return best_v, best_sharp, notes
 
 
+def _manual_exposure_works(
+    camera_index: int, get_frame: FrameGetter, lcd_mask: np.ndarray | None
+) -> tuple[bool, int, list[str]]:
+    """Probe whether the camera produces usable frames in manual-exposure mode.
+
+    Some UVC devices (observed: Sunplus "Document Camera" 04fc:2680) return
+    near-black frames in manual-exposure mode (`auto_exposure=1`) no matter
+    what `exposure_time_absolute` is set to — even the maximum. The whole
+    manual-control tuning chain (manual WB calibration + ETTR) then operates
+    on black frames and yields a black capture.
+
+    We compare aperture-priority auto against manual-at-max on this scene:
+    if auto sees plenty of light but manual-at-max stays near-black, manual
+    control is non-functional. Returns (works, auto_top, notes); also leaves
+    the camera in auto-exposure mode when it reports broken, so the caller
+    can fall straight through to a full-auto capture.
+    """
+    notes: list[str] = []
+
+    def settle() -> np.ndarray:
+        time.sleep(0.2)
+        for _ in range(6):
+            get_frame()
+        return get_frame()
+
+    exp_ctrl = _ctrl_by_name(list_controls(camera_index), "exposure_time_absolute")
+    if exp_ctrl is None or exp_ctrl.maximum is None:
+        return True, 0, notes  # no manual control to probe; assume normal path
+    hi = exp_ctrl.maximum
+    try:
+        set_value(camera_index, "auto_exposure", 3)
+    except ControlError:
+        pass
+    auto_top = _lcd_top_brightness(settle(), lcd_mask)
+    try:
+        set_value(camera_index, "auto_exposure", 1)
+        set_value(camera_index, "exposure_time_absolute", hi)
+    except ControlError as e:
+        notes.append(f"manual-exposure probe could not set manual mode: {e}")
+        return True, auto_top, notes
+    manual_top = _lcd_top_brightness(settle(), lcd_mask)
+    works = not (auto_top >= 60 and manual_top < max(30, int(auto_top * 0.3)))
+    if works:
+        notes.append(
+            f"manual-exposure probe OK (auto_top={auto_top}, manual@{hi}_top={manual_top})"
+        )
+    else:
+        notes.append(
+            f"manual exposure non-functional on this camera "
+            f"(auto_top={auto_top}, manual@{hi}_top={manual_top}); using full-auto"
+        )
+        try:
+            set_value(camera_index, "auto_exposure", 3)
+        except ControlError:
+            pass
+    return works, auto_top, notes
+
+
 def auto_tune(
     camera_index: int,
     get_frame: FrameGetter | None = None,
@@ -652,36 +710,61 @@ def auto_tune(
         get_frame = lambda: capture_frame(camera_index, warmup_frames=2)
     notes: list[str] = []
 
-    # Step 1: disable AWB so manual control sticks.
-    try:
-        set_value(camera_index, "white_balance_automatic", 0)
-        notes.append("AWB disabled (manual WB will be tuned)")
-    except ControlError as e:
-        notes.append(f"could not disable AWB: {e}")
+    # Step 0: does manual exposure control actually work on this camera? The
+    # whole manual chain (disable-AWB → manual WB → manual ETTR) assumes it
+    # does; on cameras where it doesn't, that chain operates on black frames
+    # and produces a black capture. Probe up front and, if broken, run a
+    # full-auto capture instead (camera auto-exposure + auto-WB), which is the
+    # only thing those cameras render correctly.
+    manual_ok, _auto_top, probe_notes = _manual_exposure_works(
+        camera_index, get_frame, lcd_mask
+    )
+    notes.extend(probe_notes)
 
-    # Step 2: WB calibration first, at a moderate exposure that gives the
-    # surroundings (bezel/table/board) usable mid-tones to use as the neutral
-    # reference. The LCD-content exposure search below will then pull the
-    # exposure down to its proper value while keeping the calibrated WB.
-    try:
-        set_value(camera_index, "exposure_time_absolute", 200)
-        # Drain stale frames so the WB tuning sees the moderate exposure
-        # rather than whatever was in the pipeline beforehand.
+    if not manual_ok:
+        # Full-auto path: let the camera drive exposure and white balance.
+        try:
+            set_value(camera_index, "auto_exposure", 3)
+            set_value(camera_index, "white_balance_automatic", 1)
+        except ControlError as e:
+            notes.append(f"could not enable full-auto: {e}")
         time.sleep(0.2)
         for _ in range(6):
             get_frame()
-        notes.append("set exposure=200 for WB calibration")
-    except ControlError as e:
-        notes.append(f"could not set WB-calibration exposure: {e}")
-    chosen_wb, wb_notes = _tune_white_balance(camera_index, get_frame, lcd_mask=lcd_mask)
-    notes.extend(wb_notes)
+        frame = get_frame()
+        chosen_exp = None
+        chosen_wb = None
+    else:
+        # Step 1: disable AWB so manual control sticks.
+        try:
+            set_value(camera_index, "white_balance_automatic", 0)
+            notes.append("AWB disabled (manual WB will be tuned)")
+        except ControlError as e:
+            notes.append(f"could not disable AWB: {e}")
 
-    # Step 3: ETTR exposure search — push exposure as high as possible
-    # while keeping the brightest 1% of LCD pixels below clipping.
-    chosen_exp, frame, exp_notes = _tune_exposure(
-        camera_index, get_frame, exposure_iters, lcd_mask=lcd_mask,
-    )
-    notes.extend(exp_notes)
+        # Step 2: WB calibration first, at a moderate exposure that gives the
+        # surroundings (bezel/table/board) usable mid-tones to use as the
+        # neutral reference. The LCD-content exposure search below then pulls
+        # the exposure down to its proper value while keeping the calibrated WB.
+        try:
+            set_value(camera_index, "exposure_time_absolute", 200)
+            # Drain stale frames so the WB tuning sees the moderate exposure
+            # rather than whatever was in the pipeline beforehand.
+            time.sleep(0.2)
+            for _ in range(6):
+                get_frame()
+            notes.append("set exposure=200 for WB calibration")
+        except ControlError as e:
+            notes.append(f"could not set WB-calibration exposure: {e}")
+        chosen_wb, wb_notes = _tune_white_balance(camera_index, get_frame, lcd_mask=lcd_mask)
+        notes.extend(wb_notes)
+
+        # Step 3: ETTR exposure search — push exposure as high as possible
+        # while keeping the brightest 1% of LCD pixels below clipping.
+        chosen_exp, frame, exp_notes = _tune_exposure(
+            camera_index, get_frame, exposure_iters, lcd_mask=lcd_mask,
+        )
+        notes.extend(exp_notes)
 
     # Step 4: push saturation closed-loop toward maximum colour vibrancy.
     sat_notes = _tune_saturation(camera_index, get_frame, lcd_mask=lcd_mask)

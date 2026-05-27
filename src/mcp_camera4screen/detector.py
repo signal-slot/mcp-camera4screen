@@ -163,6 +163,53 @@ def _is_frame_quad(quad: np.ndarray, frame_shape: tuple[int, int], tol_ratio: fl
     return matched >= 3
 
 
+def _bright_content_mask(value_channel: np.ndarray, percentile: float = 92.0) -> np.ndarray:
+    """Cleaned binary mask of the brightest on-screen content.
+
+    Adaptive threshold (a high percentile, dropped if it lands in the clip
+    zone) followed by an opening to kill speckle and a connected-component
+    size filter to drop isolated specular highlights / indicator LEDs. Shared
+    between `_ui_bright_quad` (bounding rect) and the coverage term in
+    `_find_screen_quad` (which fraction of all on-screen content a candidate
+    contains), so both reason about the same definition of "content".
+    """
+    h, w = value_channel.shape
+    t = int(np.percentile(value_channel, percentile))
+    if t >= 250:
+        t = int(np.percentile(value_channel, 80))
+    mask = (value_channel > t).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(
+        mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    )
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if n <= 1:
+        return np.zeros_like(mask)
+    min_cc = max(50, int(h * w * 1e-5))
+    keep = np.zeros_like(mask)
+    for i in range(1, n):
+        if stats[i, cv2.CC_STAT_AREA] >= min_cc:
+            keep[labels == i] = 255
+    return keep
+
+
+def _content_coverage(mask_bright: np.ndarray, quad: np.ndarray, total_bright: int) -> float:
+    """Fraction of all bright-content pixels that fall inside the quad.
+
+    UI content lives *on* the screen, so the true screen quad contains
+    essentially all of it (coverage ≈ 1). A crisp bright sub-rectangle (a
+    button, a white card, one panel of a multi-panel display) contains only
+    part of the content and scores lower — that's what stops the detector
+    locking onto a high-contrast sub-element instead of the whole panel.
+    """
+    if total_bright <= 0:
+        return 0.0
+    h, w = mask_bright.shape
+    qm = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillConvexPoly(qm, quad.astype(np.int32), 255)
+    inside = int(np.count_nonzero(cv2.bitwise_and(mask_bright, qm)))
+    return inside / float(total_bright)
+
+
 def _ui_bright_quad(value_channel: np.ndarray, percentile: float = 92.0) -> np.ndarray | None:
     """Quad from the rotated bounding rectangle of bright UI elements.
 
@@ -175,21 +222,7 @@ def _ui_bright_quad(value_channel: np.ndarray, percentile: float = 92.0) -> np.n
     the correct LCD outline.
     """
     h, w = value_channel.shape
-    t = int(np.percentile(value_channel, percentile))
-    if t >= 250:
-        t = int(np.percentile(value_channel, 80))
-    mask = (value_channel > t).astype(np.uint8) * 255
-    mask = cv2.morphologyEx(
-        mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    )
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    if n <= 1:
-        return None
-    min_cc = max(50, int(h * w * 1e-5))
-    keep = np.zeros_like(mask)
-    for i in range(1, n):
-        if stats[i, cv2.CC_STAT_AREA] >= min_cc:
-            keep[labels == i] = 255
+    keep = _bright_content_mask(value_channel, percentile)
     if not keep.any():
         return None
     ys, xs = np.where(keep > 0)
@@ -270,8 +303,18 @@ def _find_screen_quad(frame: np.ndarray, min_area_ratio: float) -> np.ndarray | 
     sy = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3)
     grad = cv2.magnitude(sx, sy)
 
+    # Shared "bright content" mask drives the coverage term below: how much of
+    # all the on-screen content a candidate contains.
+    content_mask = _bright_content_mask(smooth_v)
+    total_bright = int(np.count_nonzero(content_mask))
+
     min_area = w * h * min_area_ratio
     frame_area = float(w * h)
+    # Coverage is only meaningful when there is enough bright content to
+    # measure. On a near-black scene (powered-off panel against a textured
+    # surface) there is none, so we fall back to the geometry-only score.
+    use_coverage = total_bright >= 0.005 * frame_area
+
     pool: list[tuple[float, np.ndarray]] = []
     pool.extend(_candidates_from_mask(edges, min_area))
     pool.extend(_candidates_from_mask(bright, min_area))
@@ -294,11 +337,20 @@ def _find_screen_quad(frame: np.ndarray, min_area_ratio: float) -> np.ndarray | 
             return -1.0
         aspect = _aspect_score(quad)
         edge = _edge_strength_score(grad, quad)
-        # Aspect: rectangles win.
-        # Edge strength: weeds out blob candidates that don't actually
-        # coincide with a brightness transition (i.e. not a real bezel edge).
-        # Area: bigger is better, capped so a candidate that's "close to right
-        # size" isn't beaten by a candidate that's "twice the LCD size".
+        if use_coverage:
+            # Coverage dominates: the screen is whatever rectangle contains
+            # essentially ALL the on-screen content, not the crispest bright
+            # sub-rectangle. Without this, a high-contrast white card or one
+            # panel of a multi-panel dashboard (sharp edges, perfect aspect)
+            # out-scores the full panel it sits on.
+            coverage = _content_coverage(content_mask, quad, total_bright)
+            return (
+                0.15 * aspect
+                + 0.15 * edge
+                + 0.30 * min(area_ratio, 0.90)
+                + 0.40 * coverage
+            )
+        # Geometry-only fallback for content-less (near-black) scenes.
         return 0.30 * aspect + 0.35 * edge + 0.35 * min(area_ratio, 0.90)
 
     scored = [(score(item), item[1]) for item in pool]
