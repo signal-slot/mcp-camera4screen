@@ -18,6 +18,7 @@ MCP サーバー。
 | Tool             | 戻り値 | 用途                                                          |
 | ---------------- | ------ | ------------------------------------------------------------- |
 | `capture_screen` | image  | 検出 → 透視変換した画面画像。微調整パラメータ多数             |
+| `capture_burst`  | images | 検出/チューニングを初回1回だけ行い、warp を使い回して rectified 画像を連写。`count` / `interval_ms` 指定 |
 | `capture_raw`    | image  | カメラ生フレーム                                              |
 | `capture_debug`  | image  | 生フレームに検出 4 頂点を重ねた診断用                         |
 | `open_camera`    | text   | カメラを open してこのサーバーが所有する                      |

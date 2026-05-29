@@ -31,6 +31,17 @@ import numpy as np
 from mcp.server.fastmcp import FastMCP, Image
 from pydantic import BaseModel, Field
 
+# Bound OpenCV's parallel thread pool. By default OpenCV sizes its pool to the
+# CPU count; on a many-core host (e.g. 64 cores) that means ~130 OS threads per
+# process and a correspondingly large baseline RSS, for no benefit — our
+# per-frame ops (MJPG decode, cvtColor, warpPerspective, resize) on a single
+# 3264x2448 frame saturate well before that, and the live decode loop is
+# throttled to ~10 fps. Cap it so each server process stays lean.
+try:
+    cv2.setNumThreads(int(os.environ.get("MCP_CAMERA4SCREEN_CV_THREADS", "4")))
+except Exception:
+    pass
+
 from . import __version__
 from .autotune import auto_tune as _autotune_run
 from .camera import CameraError, capture_frame, list_video_devices
@@ -541,6 +552,63 @@ def _capture_with_cached_warp(idx: int) -> tuple[np.ndarray, np.ndarray]:
     return frame, det.warped
 
 
+def _establish_warp(
+    idx: int,
+    output_width: int | None,
+    output_height: int | None,
+    margin_ratio: float,
+    rotation_degrees: int,
+    flip_horizontal: bool,
+    flip_vertical: bool,
+    min_area_ratio: float,
+    manual_corners,
+    auto_tune: bool,
+) -> _CaptureResult:
+    """Detect (+ optionally autotune) once and populate `_warp_cache`.
+
+    Shared by `capture_screen` and `capture_burst`. Drops the previous warp
+    first so the live thread doesn't keep re-applying a stale warp + colour
+    profile to every decoded frame during autotune (that work starves
+    autotune's fresh-frame requests). Leaves the cache populated so
+    subsequent `_capture_with_cached_warp` calls are cheap.
+    """
+    global _warp_cache
+    with _warp_lock:
+        _warp_cache = None
+    res = _detect_screen_capture(
+        camera_index=idx,
+        output_width=output_width,
+        output_height=output_height,
+        margin_ratio=margin_ratio,
+        rotation_degrees=rotation_degrees,
+        flip_horizontal=flip_horizontal,
+        flip_vertical=flip_vertical,
+        min_area_ratio=min_area_ratio,
+        manual_corners=manual_corners,
+        auto_tune=auto_tune,
+    )
+    det = res.det
+    cached_profile = _current_color_profile()
+    if cached_profile is None:
+        cached_profile = estimate_auto_profile(det.warped)
+    with _warp_lock:
+        _warp_cache = {
+            "camera_index": idx,
+            "corners": det.corners.tolist(),
+            "output_width": det.output_size[0],
+            "output_height": det.output_size[1],
+            "margin_ratio": 0.0,
+            "requested_output_width": output_width,
+            "requested_output_height": output_height,
+            "requested_margin_ratio": margin_ratio,
+            "rotation_degrees": rotation_degrees,
+            "flip_horizontal": flip_horizontal,
+            "flip_vertical": flip_vertical,
+            "color_profile": cached_profile,
+        }
+    return res
+
+
 class ColorSwatchInput(BaseModel):
     x: float = Field(ge=0.0, le=1.0, description="Left edge in rectified-image normalized coordinates")
     y: float = Field(ge=0.0, le=1.0, description="Top edge in rectified-image normalized coordinates")
@@ -624,17 +692,9 @@ def capture_screen(
         preview.store.set_status(f"camera{idx} OK cached warp")
         return _encode(corrected, image_format, jpeg_quality)
 
-    # Drop the previous warp before autotune runs: the live thread would
-    # otherwise keep re-applying the old warp + colour profile to every
-    # decoded frame, which on an HD-sized warp is ~100 ms of CPU per frame.
-    # That work starves autotune's `_grab(fresh=True)` calls and makes the
-    # exposure / WB / saturation passes take many seconds each.
-    with _warp_lock:
-        _warp_cache = None
-
     try:
-        res = _detect_screen_capture(
-            camera_index=idx,
+        res = _establish_warp(
+            idx=idx,
             output_width=output_width,
             output_height=output_height,
             margin_ratio=margin_ratio,
@@ -655,31 +715,6 @@ def capture_screen(
     det = res.det
     detection_frame = res.detection_frame
 
-    # Cache the detected corners as the manual basis for re-warp on each live
-    # frame. We store the *pre-margin* corners (det.corners is already
-    # post-margin) so re-applying margin_ratio doesn't compound.
-    # Also cache the colour profile to use in the live callback so it doesn't
-    # have to re-run `estimate_auto_profile` (numpy.percentile over the whole
-    # image) on every preview frame — that was burning ~300% CPU.
-    cached_profile = _current_color_profile()
-    if cached_profile is None:
-        cached_profile = estimate_auto_profile(det.warped)
-    with _warp_lock:
-        _warp_cache = {
-            "camera_index": idx,
-            "corners": det.corners.tolist(),
-            "output_width": det.output_size[0],
-            "output_height": det.output_size[1],
-            "margin_ratio": 0.0,
-            "requested_output_width": output_width,
-            "requested_output_height": output_height,
-            "requested_margin_ratio": margin_ratio,
-            "rotation_degrees": rotation_degrees,
-            "flip_horizontal": flip_horizontal,
-            "flip_vertical": flip_vertical,
-            "color_profile": cached_profile,
-        }
-
     corrected = _render_screen_for_output(det.warped)
     preview.store.set("warped", corrected)
     # Debug overlay shows corners on the detection-time frame (which is the
@@ -691,6 +726,92 @@ def capture_screen(
         f"rot={rotation_degrees} margin={margin_ratio}"
     )
     return _encode(corrected, image_format, jpeg_quality)
+
+
+@mcp.tool()
+def capture_burst(
+    camera_index: CameraIndex = None,
+    count: Annotated[int, Field(ge=2, le=30, description="Number of rectified frames to capture in the burst")] = 5,
+    interval_ms: Annotated[int, Field(ge=0, le=10000, description="Delay between consecutive frames in milliseconds. 0 = as fast as the decode loop delivers fresh frames.")] = 200,
+    output_width: Annotated[int | None, Field(ge=16, le=8192, description="Force output width in pixels")] = None,
+    output_height: Annotated[int | None, Field(ge=16, le=8192, description="Force output height in pixels")] = None,
+    margin_ratio: Annotated[float, Field(ge=-0.5, le=0.5, description="Crop inside (positive) or extend beyond (negative) the detected quad, as a fraction toward the centroid")] = 0.0,
+    rotation_degrees: Annotated[int, Field(description="Rotate result. Multiples of 90 are exact; other values use affine rotation.")] = 0,
+    flip_horizontal: bool = False,
+    flip_vertical: bool = False,
+    min_area_ratio: Annotated[float, Field(ge=0.0, le=1.0, description="Minimum detected quad area as a fraction of the frame")] = 0.05,
+    manual_corners: Corners = None,
+    image_format: Annotated[str, Field(pattern="^(png|jpeg)$")] = "jpeg",
+    jpeg_quality: Annotated[int, Field(ge=1, le=100)] = 85,
+    auto_tune: Annotated[bool, Field(description="Run the closed-loop exposure/WB/saturation/focus tune once before the burst. The same tuned settings and warp are reused for every frame.")] = True,
+    refresh_detection: Annotated[bool, Field(description="Re-detect the screen and refresh the cached warp before bursting. Default false: reuse the last detection if available.")] = False,
+):
+    """Capture a rapid burst of `count` rectified screen images.
+
+    Detection (and the auto-tune, if enabled) runs ONCE up front to fix the
+    perspective warp and camera settings; then the cached warp is re-applied
+    to `count` successive fresh frames spaced `interval_ms` apart. This is the
+    way to capture motion / transitions / animation on the LCD without paying
+    the ~1 s detect+tune cost per frame.
+
+    Returns the frames as a list of images (JPEG by default to keep the
+    response small). Defaults to jpeg quality 85; raise `count` with care —
+    every frame is embedded in the response.
+    """
+    preview = _ensure_preview()
+    idx = _resolve_camera_index(camera_index)
+
+    if refresh_detection or not _cached_capture_matches(
+        idx=idx,
+        output_width=output_width,
+        output_height=output_height,
+        margin_ratio=margin_ratio,
+        rotation_degrees=rotation_degrees,
+        flip_horizontal=flip_horizontal,
+        flip_vertical=flip_vertical,
+        manual_corners=manual_corners,
+    ):
+        try:
+            _establish_warp(
+                idx=idx,
+                output_width=output_width,
+                output_height=output_height,
+                margin_ratio=margin_ratio,
+                rotation_degrees=rotation_degrees,
+                flip_horizontal=flip_horizontal,
+                flip_vertical=flip_vertical,
+                min_area_ratio=min_area_ratio,
+                manual_corners=manual_corners,
+                auto_tune=auto_tune,
+            )
+        except CameraError as exc:
+            preview.store.set_status(f"camera{idx} burst setup failed: {exc}")
+            raise
+        except DetectionError as exc:
+            preview.store.set_status(f"burst detection failed: {exc}")
+            raise
+
+    images: list[Image] = []
+    last_corrected = None
+    for i in range(count):
+        if i > 0 and interval_ms > 0:
+            time.sleep(interval_ms / 1000.0)
+        try:
+            _, warped = _capture_with_cached_warp(idx)
+        except (CameraError, DetectionError) as exc:
+            preview.store.set_status(f"camera{idx} burst stopped at {i}/{count}: {exc}")
+            break
+        last_corrected = _render_screen_for_output(warped)
+        images.append(_encode(last_corrected, image_format, jpeg_quality))
+
+    if not images:
+        raise CameraError(f"camera{idx} burst produced no frames")
+    if last_corrected is not None:
+        preview.store.set("warped", last_corrected)
+    preview.store.set_status(
+        f"camera{idx} burst {len(images)}/{count} interval={interval_ms}ms"
+    )
+    return images
 
 
 @mcp.tool()
