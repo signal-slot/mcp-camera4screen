@@ -122,45 +122,83 @@ def _interior_uniformity(gray: np.ndarray, quad: np.ndarray) -> float:
     return float(max(0.0, 1.0 - s / 80.0))
 
 
-def _edge_strength_score(grad: np.ndarray, quad: np.ndarray, thickness: int = 8) -> float:
-    """Mean gradient magnitude along the quad's border, normalised to 0..1.
+_MIN_BEZEL_STEP = 0.08  # ~20 grey levels: a clearly-visible bezel transition.
 
-    The real LCD/bezel transition has a non-trivial gradient; a "phantom" quad
-    that just traces the image frame (no actual content boundary there) scores
-    near zero. This is the discriminator that lets us drop the heuristic
-    92%-area rejection — real LCDs that fill almost the whole frame still
-    have a real edge, false detections of "the frame itself" don't.
+
+def _border_contrast_score(gray: np.ndarray, quad: np.ndarray, band: int) -> float:
+    """0..1 measure of how real the quad's boundary is, resolution-independent.
+
+    A genuine screen edge is a step in brightness: the panel on one side, the
+    bezel/surround on the other (dark LCD inside a white frame, or bright
+    content inside a dark bezel — either way a step). We measure the mean
+    |inside - outside| intensity difference in a thin ring straddling the quad
+    perimeter. A "phantom" quad that merely traces the image frame, or sits in
+    uniform background, has no step across its border and scores ~0.
+
+    This replaces an earlier gradient-in-a-fixed-8px-band measure that was
+    resolution-DEPENDENT: at native camera resolution a razor-sharp bezel edge
+    occupies only 2-3px of the band so its mean gradient was diluted, and the
+    95th-percentile normaliser rose with all the fine high-res detail — so the
+    real boundary stopped out-scoring a frame-spanning false positive. The
+    inside-vs-outside step is immune to both: it scales the sampling ring with
+    the image and compares region means, not per-pixel gradient. The step is
+    saturated by `_MIN_BEZEL_STEP` so a tiny high-contrast sub-rectangle (a
+    white card on the panel) cannot beat the whole panel on boundary alone —
+    once the boundary is "clearly real", geometry (area, coverage) ranks.
     """
-    h, w = grad.shape
-    m = np.zeros((h, w), dtype=np.uint8)
-    pts = quad.reshape(-1, 2).astype(np.int32)
-    cv2.polylines(m, [pts], True, 255, thickness)
-    if not m.any():
+    h, w = gray.shape
+    filled = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillConvexPoly(filled, quad.reshape(-1, 2).astype(np.int32), 255)
+    ker = cv2.getStructuringElement(cv2.MORPH_RECT, (band, band))
+    inside_band = cv2.subtract(filled, cv2.erode(filled, ker))
+    outside_band = cv2.subtract(cv2.dilate(filled, ker), filled)
+    if not inside_band.any() or not outside_band.any():
         return 0.0
-    selection = grad[m > 0]
-    if selection.size == 0:
-        return 0.0
-    norm = float(np.percentile(grad, 95)) + 1e-3
-    return float(min(1.0, selection.mean() / norm))
+    mean_in = float(cv2.mean(gray, mask=inside_band)[0])
+    mean_out = float(cv2.mean(gray, mask=outside_band)[0])
+    step = abs(mean_in - mean_out) / 255.0
+    return float(min(1.0, step / _MIN_BEZEL_STEP))
 
 
-def _is_frame_quad(quad: np.ndarray, frame_shape: tuple[int, int], tol_ratio: float = 0.015) -> bool:
-    """True if the quad just traces the image frame itself.
+def _is_frame_quad(
+    quad: np.ndarray,
+    frame_shape: tuple[int, int],
+    tol_ratio: float = 0.015,
+    max_extent: float = 0.96,
+) -> bool:
+    """True if the quad traces the whole camera view rather than a framed screen.
 
-    Reject those: a real LCD might fill the frame, but its corners won't be
-    pinned to (0,0)/(W,0)/(W,H)/(0,H) exactly — there is always a tiny
-    perspective offset or bezel margin.
+    Two sufficient conditions:
+      1. Three or more vertices sit on the image corners — a clean rectangle
+         pinned to the frame.
+      2. Its bounding box spans essentially the WHOLE image in BOTH axes
+         (> max_extent of width AND height). A real LCD is captured with some
+         surround visible (the printed bezel/holder around it), so its bounding
+         box never fills both axes at once — only a quad that has wrapped the
+         entire scene does. This catches skewed approxPolyDP rectangles whose
+         vertices miss the exact corners (so condition 1 lets them through) but
+         whose extent still covers the frame; without it, such a quad wins on
+         area + coverage at the exposures where its border happens to land on a
+         weak contrast step (e.g. the outer edge of the bright bezel against the
+         darker background just inside the frame).
     """
     h, w = frame_shape
+    quad_pts = quad.reshape(-1, 2).astype(np.float32)
+
     tol = tol_ratio * max(h, w)
     corners = np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32)
-    quad_pts = quad.reshape(-1, 2).astype(np.float32)
-    matched = 0
-    for corner in corners:
-        dists = np.linalg.norm(quad_pts - corner, axis=1)
-        if dists.min() < tol:
-            matched += 1
-    return matched >= 3
+    matched = sum(
+        1
+        for corner in corners
+        if np.linalg.norm(quad_pts - corner, axis=1).min() < tol
+    )
+    if matched >= 3:
+        return True
+
+    xs, ys = quad_pts[:, 0], quad_pts[:, 1]
+    spans_width = (xs.max() - xs.min()) >= max_extent * (w - 1)
+    spans_height = (ys.max() - ys.min()) >= max_extent * (h - 1)
+    return bool(spans_width and spans_height)
 
 
 def _bright_content_mask(value_channel: np.ndarray, percentile: float = 92.0) -> np.ndarray:
@@ -276,10 +314,10 @@ def _find_screen_quad(frame: np.ndarray, min_area_ratio: float) -> np.ndarray | 
         brightest UI elements; the strategy of last resort that still works
         on dark/black-base LCDs with non-black bezels (where every
         brightness-vs-darkness segmentation fails).
-    Then scores each candidate by aspect + boundary edge strength + area, and
-    returns the winner. The `_edge_strength_score` discriminator replaces the
-    old hard "area > 92%" rejection: real LCDs that genuinely fill the frame
-    have a real bezel edge, false "frame itself" detections do not.
+    Then scores each candidate by aspect + area + content-coverage, gated by
+    `_border_contrast_score`. The boundary gate replaces the old hard
+    "area > 92%" rejection: real LCDs that genuinely fill the frame have a real
+    brightness step at their border, false "frame itself" detections do not.
     """
     h, w = frame.shape[:2]
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -299,10 +337,6 @@ def _find_screen_quad(frame: np.ndarray, min_area_ratio: float) -> np.ndarray | 
     dark = cv2.bitwise_not(bright)
     bezel_hole = _bezel_hole_mask(smooth_v)
 
-    sx = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3)
-    sy = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3)
-    grad = cv2.magnitude(sx, sy)
-
     # Shared "bright content" mask drives the coverage term below: how much of
     # all the on-screen content a candidate contains.
     content_mask = _bright_content_mask(smooth_v)
@@ -310,6 +344,9 @@ def _find_screen_quad(frame: np.ndarray, min_area_ratio: float) -> np.ndarray | 
 
     min_area = w * h * min_area_ratio
     frame_area = float(w * h)
+    # Ring half-width for the border-contrast gate, scaled to the image so the
+    # measure is resolution-independent (≈1.2% of the long edge, min 8px).
+    band = max(8, int(round(0.012 * max(h, w))))
     # Coverage is only meaningful when there is enough bright content to
     # measure. On a near-black scene (powered-off panel against a textured
     # surface) there is none, so we fall back to the geometry-only score.
@@ -336,22 +373,31 @@ def _find_screen_quad(frame: np.ndarray, min_area_ratio: float) -> np.ndarray | 
         if _is_frame_quad(quad, (h, w)):
             return -1.0
         aspect = _aspect_score(quad)
-        edge = _edge_strength_score(grad, quad)
+        boundary = _border_contrast_score(gray, quad, band)
+        # The border-contrast gate is the physical signature of a real screen
+        # boundary: a genuine LCD has a brightness STEP all the way around —
+        # a dark bezel around bright content, or (as on a dark dashboard inside
+        # a white printed frame) a bright surround around a dark panel. A quad
+        # that merely traces the whole view, or engulfs the bright surround,
+        # has no such step across its border. Gating the whole score by
+        # `boundary` makes that step a NECESSARY condition: no amount of area
+        # or brightness-coverage can promote a quad that is not actually
+        # bounded by a real edge — which is exactly how a frame-spanning blob
+        # that swallows a bright bezel/frame used to win.
         if use_coverage:
-            # Coverage dominates: the screen is whatever rectangle contains
-            # essentially ALL the on-screen content, not the crispest bright
-            # sub-rectangle. Without this, a high-contrast white card or one
-            # panel of a multi-panel dashboard (sharp edges, perfect aspect)
-            # out-scores the full panel it sits on.
+            # Among genuinely bounded candidates, prefer the one that contains
+            # essentially ALL the on-screen content (not the crispest bright
+            # sub-rectangle) and is large and screen-shaped. Coverage no longer
+            # dominates — it ranks real screens, it cannot resurrect a
+            # frame-spanning false positive, because that is killed by the gate.
             coverage = _content_coverage(content_mask, quad, total_bright)
-            return (
-                0.15 * aspect
-                + 0.15 * edge
+            return boundary * (
+                0.40 * aspect
                 + 0.30 * min(area_ratio, 0.90)
-                + 0.40 * coverage
+                + 0.30 * coverage
             )
         # Geometry-only fallback for content-less (near-black) scenes.
-        return 0.30 * aspect + 0.35 * edge + 0.35 * min(area_ratio, 0.90)
+        return boundary * (0.50 * aspect + 0.50 * min(area_ratio, 0.90))
 
     scored = [(score(item), item[1]) for item in pool]
     scored.sort(key=lambda x: x[0], reverse=True)
