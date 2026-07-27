@@ -36,6 +36,10 @@ class PreviewStore:
             "debug": _Slot(),
         }
         self._last_status: str = "waiting for first capture"
+        # Monotonic timestamp of the last browser request. Lets the live
+        # thread tell whether anyone is actually watching the preview, so it
+        # can skip the expensive continuous decode when nobody is.
+        self._last_access: float = 0.0
 
     def set(self, kind: str, image: np.ndarray, jpeg_quality: int = 85) -> None:
         if kind not in self._slots:
@@ -57,6 +61,18 @@ class PreviewStore:
     def status(self) -> str:
         with self._lock:
             return self._last_status
+
+    def note_access(self) -> None:
+        """Record that a browser just fetched a preview resource."""
+        with self._lock:
+            self._last_access = time.monotonic()
+
+    def seconds_since_access(self) -> float:
+        """Seconds since the last browser request (inf if never accessed)."""
+        with self._lock:
+            if self._last_access == 0.0:
+                return float("inf")
+            return time.monotonic() - self._last_access
 
 
 _INDEX_HTML = """<!doctype html>
@@ -123,6 +139,7 @@ def _make_handler(store: PreviewStore) -> type[http.server.BaseHTTPRequestHandle
             return
 
         def _send_jpeg(self, kind: str) -> None:
+            store.note_access()
             slot = store.get(kind)
             if not slot.data:
                 self.send_response(204)
@@ -146,6 +163,7 @@ def _make_handler(store: PreviewStore) -> type[http.server.BaseHTTPRequestHandle
                 self.wfile.write(body)
                 return
             if path == "/status":
+                store.note_access()
                 body = store.status().encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")

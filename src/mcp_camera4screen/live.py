@@ -27,6 +27,12 @@ from .camera import _MJPG, max_mjpg_size  # type: ignore[attr-defined]
 _DECODE_FPS = 10.0
 _DECODE_MIN_INTERVAL = 1.0 / _DECODE_FPS
 
+# How long an on-demand decode request (a capture asking for a fresh frame)
+# keeps the loop decoding. Long enough to cover a capture's fresh-frame wait
+# plus the autotune control settle, after which the loop falls back to the
+# viewer-driven gate.
+_DECODE_REQUEST_WINDOW = 2.5
+
 
 class LiveStream:
     def __init__(self) -> None:
@@ -38,6 +44,14 @@ class LiveStream:
         self._stop = threading.Event()
         self._on_frame: Callable[[np.ndarray], None] | None = None
         self._last_error: str | None = None
+        self._frame_ts: float = 0.0
+        # Viewer-driven decode gate. `_want_decode` is supplied by the server
+        # and returns True while a browser is actively watching the preview;
+        # `_decode_until` is a monotonic deadline bumped by `request_decode`
+        # whenever a capture needs fresh frames. When neither says "decode",
+        # the loop only grabs (drains buffers) and skips the costly MJPG decode.
+        self._want_decode: Callable[[], bool] | None = None
+        self._decode_until: float = 0.0
 
     @property
     def index(self) -> int | None:
@@ -49,6 +63,35 @@ class LiveStream:
 
     def set_on_frame(self, cb: Callable[[np.ndarray], None] | None) -> None:
         self._on_frame = cb
+
+    def set_want_decode(self, predicate: Callable[[], bool] | None) -> None:
+        """Install the viewer-active predicate that gates continuous decode.
+
+        When set, the loop only decodes MJPG (the expensive step) while the
+        predicate returns True or an on-demand request is in flight. When
+        unset (None), decode is always on — preserving the original behavior.
+        """
+        self._want_decode = predicate
+
+    def request_decode(self, window: float = _DECODE_REQUEST_WINDOW) -> None:
+        """Force the loop to decode frames for the next `window` seconds.
+
+        Called by any consumer that needs a fresh decoded frame (captures,
+        autotune) so on-demand reads still work even when no browser is
+        watching the preview.
+        """
+        self._decode_until = time.monotonic() + window
+
+    def _should_decode(self, now: float) -> bool:
+        if now < self._decode_until:
+            return True
+        pred = self._want_decode
+        if pred is None:
+            return True
+        try:
+            return bool(pred())
+        except Exception:
+            return True
 
     def switch_to(
         self,
@@ -136,6 +179,13 @@ class LiveStream:
             now = time.monotonic()
             if now - last_decode < _DECODE_MIN_INTERVAL:
                 continue
+
+            # Skip the costly MJPG decode unless someone actually wants frames
+            # (a browser watching the preview, or a capture in flight). The
+            # grab() above already recycled the buffer, so staying here keeps
+            # the stream drained without burning a core on decode+encode.
+            if not self._should_decode(now):
+                continue
             last_decode = now
 
             try:
@@ -148,6 +198,7 @@ class LiveStream:
             self._last_error = None
             with self._lock:
                 self._frame = frame
+                self._frame_ts = time.monotonic()
             cb = self._on_frame
             if cb is not None:
                 try:
@@ -159,8 +210,18 @@ class LiveStream:
         with self._lock:
             return None if self._frame is None else self._frame.copy()
 
+    def latest_age(self) -> float:
+        """Seconds since the current frame was decoded (inf if none yet)."""
+        with self._lock:
+            if self._frame is None:
+                return float("inf")
+            return time.monotonic() - self._frame_ts
+
     def wait_for_frame(self, timeout: float = 1.0) -> bool:
         """Block until a frame is available, up to `timeout` seconds."""
+        # A waiter wants a decoded frame even if no browser is watching, so
+        # nudge the loop out of its idle (grab-only) state.
+        self.request_decode(timeout + 0.5)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self._lock:
@@ -171,6 +232,7 @@ class LiveStream:
 
     def next_fresh_frame(self, timeout: float = 1.0) -> np.ndarray | None:
         """Wait until the live thread delivers a frame newer than the current one."""
+        self.request_decode(timeout + 0.5)
         with self._lock:
             current = self._frame
         deadline = time.monotonic() + timeout

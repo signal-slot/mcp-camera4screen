@@ -91,6 +91,13 @@ _PREVIEW_MIN_INTERVAL = 1.0 / _PREVIEW_FPS
 _PREVIEW_MAX_WIDTH = 1280
 _last_preview_push: float = 0.0
 
+# A browser viewing the preview polls images + status every ~150 ms. If we
+# haven't been polled within this window, nobody is watching and the live
+# thread should stop decoding (it keeps the camera open + buffers drained, so
+# the next capture is still fast). Generous enough to ride out a tab switch or
+# a brief network hiccup without flapping.
+_PREVIEW_IDLE_TIMEOUT = 3.0
+
 
 def _downscale_for_preview(frame: np.ndarray) -> np.ndarray:
     h, w = frame.shape[:2]
@@ -204,9 +211,22 @@ def _on_live_frame(frame: np.ndarray) -> None:
         pass
 
 
+def _preview_viewer_active() -> bool:
+    """True while a browser is actively polling the preview page.
+
+    Drives the live thread's decode gate: when no one is watching (and no
+    capture is requesting fresh frames), the thread stops decoding MJPG so an
+    idle, unwatched server doesn't burn CPU continuously decoding + encoding.
+    """
+    if _preview is None:
+        return False
+    return _preview.store.seconds_since_access() < _PREVIEW_IDLE_TIMEOUT
+
+
 def _ensure_live(idx: int) -> bool:
     _ensure_preview()
     _live.set_on_frame(_on_live_frame)
+    _live.set_want_decode(_preview_viewer_active)
     return _live.switch_to(idx)
 
 
@@ -227,9 +247,12 @@ def _grab(idx: int, fresh: bool = False) -> np.ndarray:
     if fresh:
         f = _live.next_fresh_frame(timeout=2.0)
     else:
-        if _live.latest() is None:
-            _live.wait_for_frame(timeout=2.0)
-        f = _live.latest()
+        # The decode gate may have idled the loop, leaving `latest()` stale.
+        # Pull a fresh frame unless the cached one is genuinely recent.
+        if _live.latest() is None or _live.latest_age() > 1.0:
+            f = _live.next_fresh_frame(timeout=2.0)
+        else:
+            f = _live.latest()
     if f is None:
         raise CameraError(
             f"live stream has no frames from /dev/video{idx} "
